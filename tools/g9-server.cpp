@@ -1294,7 +1294,7 @@ private:
                 try { rd_row_ = read(s, *rd_); }
                 catch (const std::exception & e) { rd_->drop_n(); rd_err_ = e.what()[0] ? e.what() : "prefill failed"; }
                 rd_->set_cus(rd_cus_);
-                G9_CK(hipStreamSynchronize(rd_->stream()));
+                try { G9_CK(hipStreamSynchronize(rd_->stream())); } catch (...) {}
                 pf_end();   // the reader finished this prompt (ok or failed)
                 if (rd_fr_) { fprintf(stderr, "g9-server: the reader holds %.2f GB of VRAM after its first prompt, %.2f GB free\n", (rd_fr_ - std::min(rd_fr_, device_free_bytes())) / 1e9, device_free_bytes() / 1e9); rd_fr_ = 0; }
                 { std::lock_guard<std::mutex> lk(qm_); rd_done_ = true; }
@@ -2466,6 +2466,14 @@ int main(int argc, char ** argv) {
         const int inf = g_met.inflight.load();
         put("llamacpp:requests_processing", "gauge", "Requests running.", std::min(inf, eng.n_slots()));
         put("llamacpp:requests_deferred", "gauge", "Requests waiting for a slot.", std::max(0, inf - eng.n_slots()));
+        {
+            // self-heal: nothing running but pf state left over (a cancelled read that missed its pf_end)
+            if (inf <= 0) {
+                std::lock_guard<std::mutex> lk(g_met.pf_mu);
+                for (int i = 0; i < Metrics::PF_SLOTS; ++i) g_met.pf_act_s[i] = false;
+                g_met.pf_active = false; g_met.pf_slot = -1;
+            }
+        }
         {
             double prog = 0; int done = 0, total = 0, slot = -1; double rate = 0;
             pf_snapshot(prog, done, total, rate, slot);
