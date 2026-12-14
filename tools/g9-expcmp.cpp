@@ -53,7 +53,7 @@ static Parsed parse(const char * path) {
     uint64_t desc = 0;
     for (auto & t : ts) desc += 8 + t.name.size() + 4 + 8 * t.dims.size() + 4 + 8;
     Parsed p; p.ts = std::move(ts);
-    p.data_off = ((uint64_t) hdr_end + desc + 31) / 32 * 32;
+    p.data_off = ((uint64_t) hdr_end + 31) / 32 * 32;   // hdr_end already includes descriptor bytes
     (void) meta_start; (void) meta_end;
     return p;
 }

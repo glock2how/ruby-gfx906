@@ -177,7 +177,7 @@ int main(int argc, char ** argv) {
     uint64_t desc_size = 0;
     for (size_t i = 0; i < ntch; ++i) desc_size += desc_len(ts[i]);
     const uint64_t ALIGN = 32;
-    uint64_t data_start = ((uint64_t) hdr_end + desc_size + ALIGN - 1) / ALIGN * ALIGN;
+    uint64_t data_start = ((uint64_t) hdr_end + ALIGN - 1) / ALIGN * ALIGN;   // hdr_end is ALREADY after descriptors
     struct Buf { std::vector<char> v; void p(const void * d, size_t n) { v.insert(v.end(), (const char *) d, (const char *) d + n); } } B;
     std::vector<Out> outs(ntch);
     uint64_t cur_rel = 0, cur_rel_total = 0;
@@ -196,7 +196,7 @@ int main(int argc, char ** argv) {
     cur_rel_total = cur_rel;
     if (B.v.size() != desc_size) { fprintf(stderr, "descriptor size mismatch\n"); return 1; }
     std::fwrite(B.v.data(), 1, B.v.size(), fo);
-    uint64_t pos = (uint64_t) hdr_end + B.v.size();
+    uint64_t pos = (uint64_t) hdr_end;   // actual file position after writing descriptors
     if (pos < data_start) { std::vector<char> z(data_start - pos, 0); std::fwrite(z.data(), 1, z.size(), fo); }
 
     // conversion (parallel over tensors, per-thread handles, results buffered in RAM)
@@ -242,7 +242,8 @@ int main(int argc, char ** argv) {
         }
         abs_pos += o.bytes;
     }
-    if (abs_pos < data_start + cur_rel_total) zwrite(data_start + cur_rel_total - abs_pos);
+    uint64_t want = data_start + cur_rel_total + (64ull << 20);   // trailing slack: loader compares against model-side nbytes
+    if (abs_pos < want) zwrite(want - abs_pos);
     std::fclose(fi); std::fclose(fo);
     printf("wrote %s\n", out_path);
     return 0;
