@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -135,7 +136,8 @@ int main(int argc, char ** argv) {
     std::vector<float> xf; std::vector<uint8_t> yb;
     for (size_t i = 0; i < ntch; ++i) {
         const Out & o = outs[i];
-        printf("[%zu/%llu] %s ty=%u conv=%d off=%llu bytes=%llu\n", i, (unsigned long long) ntch, ts[i].name.c_str(), o.t.type, conv[i], (unsigned long long) ts[i].offset, (unsigned long long) o.bytes);
+        printf("[%zu/%llu] %s src=%s tgt=%s conv=%d off=%llu bytes=%llu\n", i, (unsigned long long) ntch, ts[i].name.c_str(),
+               ggml_type_name((ggml_type) ts[i].type), ggml_type_name((ggml_type) o.t.type), conv[i], (unsigned long long) ts[i].offset, (unsigned long long) o.bytes);
         std::fseek(fi, ts[i].offset, SEEK_SET);
         if (!conv[i]) {
             std::vector<char> tmp(std::min<uint64_t>(o.bytes, 1u << 24));
@@ -155,6 +157,12 @@ int main(int argc, char ** argv) {
             uint64_t cr = std::min<uint64_t>(rpc, rows - done);
             rd(fi, sb.data(), cr * row_src);
             for (uint64_t r = 0; r < cr; ++r) ST->to_float(sb.data() + r * row_src, xf.data() + r * K, K);
+            for (uint64_t r = 0; r < cr * K; ++r)
+                if (!std::isfinite(xf[r])) {
+                    fprintf(stderr, "NON-FINITE after dequant: %s row %llu elem %llu val %g (src %s)\n",
+                            ts[i].name.c_str(), (unsigned long long)(r / K), (unsigned long long)(r % K), xf[r], ggml_type_name((ggml_type) ts[i].type));
+                    return 2;
+                }
             for (uint64_t r = 0; r < cr; ++r) TT->from_float_ref(xf.data() + r * K, yb.data() + r * row_dst, K);
             std::fwrite(yb.data(), 1, cr * row_dst, fo);
             done += cr;
