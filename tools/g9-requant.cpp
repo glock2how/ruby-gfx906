@@ -185,12 +185,13 @@ int main(int argc, char ** argv) {
         uint32_t ty = (conv[i] && good[i]) ? (uint32_t) tgt : ts[i].type;
         uint64_t bytes = nbytes(params(ts[i]), ty);
         outs[i] = { ty, cur_rel, bytes };
+        uint64_t off = cur_rel;
         cur_rel += (bytes + ALIGN - 1) / ALIGN * ALIGN;
         uint64_t nn = ts[i].name.size();
         B.p(&nn, 8); B.p(ts[i].name.data(), nn);
         uint32_t nd = ts[i].dims.size(); B.p(&nd, 4);
         for (auto d : ts[i].dims) B.p(&d, 8);
-        B.p(&ty, 4); uint64_t off = cur_rel; B.p(&off, 8);
+        B.p(&ty, 4); B.p(&off, 8);
     }
     cur_rel_total = cur_rel;
     if (B.v.size() != desc_size) { fprintf(stderr, "descriptor size mismatch\n"); return 1; }
