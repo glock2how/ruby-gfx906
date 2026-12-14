@@ -171,26 +171,28 @@ int main(int argc, char ** argv) {
         std::fwrite(mb.data(), 1, mb.size(), fo);
     }
 
-    // descriptors + layout with final types/sizes (absolute offsets in the output)
+    // descriptors + layout: OFFESTS ARE DATA-RELATIVE (llama.cpp house style: off[0]=0,
+    // loader adds the data-section base) and tensors are packed with GGML_PAD(size, 32)
+    // between them - exactly what gguf.cpp's loader validates (offset == accumulated padded size).
     uint64_t desc_size = 0;
     for (size_t i = 0; i < ntch; ++i) desc_size += desc_len(ts[i]);
     const uint64_t ALIGN = 32;
     uint64_t data_start = ((uint64_t) hdr_end + desc_size + ALIGN - 1) / ALIGN * ALIGN;
     struct Buf { std::vector<char> v; void p(const void * d, size_t n) { v.insert(v.end(), (const char *) d, (const char *) d + n); } } B;
     std::vector<Out> outs(ntch);
-    uint64_t cur = data_start;
+    uint64_t cur_rel = 0, cur_rel_total = 0;
     for (size_t i = 0; i < ntch; ++i) {
         uint32_t ty = (conv[i] && good[i]) ? (uint32_t) tgt : ts[i].type;
         uint64_t bytes = nbytes(params(ts[i]), ty);
-        cur = (cur + ALIGN - 1) / ALIGN * ALIGN;
-        outs[i] = { ty, cur, bytes };
-        cur += bytes;
+        outs[i] = { ty, cur_rel, bytes };
+        cur_rel += (bytes + ALIGN - 1) / ALIGN * ALIGN;
         uint64_t nn = ts[i].name.size();
         B.p(&nn, 8); B.p(ts[i].name.data(), nn);
         uint32_t nd = ts[i].dims.size(); B.p(&nd, 4);
         for (auto d : ts[i].dims) B.p(&d, 8);
-        B.p(&ty, 4); uint64_t off = cur - bytes; B.p(&off, 8);
+        B.p(&ty, 4); uint64_t off = cur_rel; B.p(&off, 8);
     }
+    cur_rel_total = cur_rel;
     if (B.v.size() != desc_size) { fprintf(stderr, "descriptor size mismatch\n"); return 1; }
     std::fwrite(B.v.data(), 1, B.v.size(), fo);
     uint64_t pos = (uint64_t) hdr_end + B.v.size();
@@ -221,9 +223,13 @@ int main(int argc, char ** argv) {
         }
         std::fclose(f);
     }
-    // sequential write: converted buffers + verbatim copies
+    // sequential write: pad to each tensor's relative slot, then its bytes; trailing pad at EOF
+    auto zwrite = [&fo](uint64_t n) { std::vector<char> z(std::min<uint64_t>(n, 1u << 20), 0); while (n) { uint64_t c = std::min<uint64_t>(n, z.size()); std::fwrite(z.data(), 1, c, fo); n -= c; } };
+    uint64_t abs_pos = data_start;
     for (size_t i = 0; i < ntch; ++i) {
         const Out & o = outs[i];
+        uint64_t target = data_start + o.off;
+        if (abs_pos < target) { zwrite(target - abs_pos); abs_pos = target; }
         if (conv[i] && good[i]) {
             std::fwrite(tbuf[i].data(), 1, tbuf[i].size(), fo);
             printf("  converted %s %s -> %s (%.2fG params)\n", ts[i].name.c_str(), ggml_type_name((ggml_type) ts[i].type), tgt_name, params(ts[i]) / 1e9);
@@ -233,7 +239,9 @@ int main(int argc, char ** argv) {
             uint64_t left = o.bytes;
             while (left) { uint64_t c = std::min<uint64_t>(left, tmp.size()); rd(fi, tmp.data(), c); std::fwrite(tmp.data(), 1, c, fo); left -= c; }
         }
+        abs_pos += o.bytes;
     }
+    if (abs_pos < data_start + cur_rel_total) zwrite(data_start + cur_rel_total - abs_pos);
     std::fclose(fi); std::fclose(fo);
     printf("wrote %s\n", out_path);
     return 0;
