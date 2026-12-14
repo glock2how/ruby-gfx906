@@ -3128,6 +3128,8 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
 // nt <= mv_cols_ (decode, forward_n, decode_batch, short MTP runs): the (token, slot) pairs as nt K rows, ids read on
 // the device (mv_q8_ids, no host sync). A prefill chunk: the ids to the host, rows grouped by expert (Inkling::moe).
 double g_moe_j_ms[4] = {0,0,0,0};   // G9_MOE_PROF=1: gate / up / down / shared+out matvec ms in the prefill MoE path
+double g_moe_rt_ms[4][64] = {};
+long g_moe_rt_n[4][64] = {};        // same split by (role, weight type): role 0 gate, 1 up, 2 down
 void Qwen35::layer_moe(int il, int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
@@ -3173,12 +3175,13 @@ void Qwen35::layer_moe(int il, int nt) {
     if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     else k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     static const bool mprof = getenv("G9_MOE_PROF") && atoi(getenv("G9_MOE_PROF")) != 0;
-    auto mtick = [&](int idx, auto f) {
-        if (!mprof) { f(); return; }
+    auto mtick = [&](int idx, auto f) -> double {
+        if (!mprof) { f(); return 0; }
         hipEvent_t a, b; hipEventCreate(&a); hipEventCreate(&b);
         hipEventRecord(a, st_); f(); hipEventRecord(b, st_);
         hipEventSynchronize(b); float ms; hipEventElapsedTime(&ms, a, b);
         g_moe_j_ms[idx] += ms; hipEventDestroy(a); hipEventDestroy(b);
+        return ms;
     };
     const int nwe = (int) (q8_bytes(E) / 4);
     const int * srow = nullptr;
@@ -3300,11 +3303,15 @@ void Qwen35::layer_moe(int il, int nt) {
                 for (int e = 0; e < NE; ++e)
                     if (cnt[e]) mv_q8(W, e, (const char *) y + (size_t) off[e] * ys * Q8_BYTES, ys, out + (size_t) off[e] * os, os, cnt[e], st_);
         };
-        mtick(0, [&]{ run(0, myq_.p, E / QK8, gp, GS); });
-        if (!mrg) mtick(1, [&]{ run(1, myq_.p, E / QK8, up, GS); });
-        k_swiglu_q8<<<dim3((Fr + 255) / 256, nr), 256, 0, st_>>>(gp, up, Fr, GS, hql);
-        hjoin(nr);
-        mtick(2, [&]{ run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er); });
+        {
+            double ms = mtick(0, [&]{ run(0, myq_.p, E / QK8, gp, GS); });
+            if (ms) { int t = Wm[0]->L.type & 63; g_moe_rt_ms[0][t] += ms; ++g_moe_rt_n[0][t]; }
+            if (!mrg) { ms = mtick(1, [&]{ run(1, myq_.p, E / QK8, up, GS); }); if (ms) { int t = Wm[1]->L.type & 63; g_moe_rt_ms[1][t] += ms; ++g_moe_rt_n[1][t]; } }
+            k_swiglu_q8<<<dim3((Fr + 255) / 256, nr), 256, 0, st_>>>(gp, up, Fr, GS, hql);
+            hjoin(nr);
+            ms = mtick(2, [&]{ run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er); });
+            if (ms) { int t = Wm[2]->L.type & 63; g_moe_rt_ms[2][t] += ms; ++g_moe_rt_n[2][t]; }
+        }
         srow = srw;
         }
     }

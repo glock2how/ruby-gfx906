@@ -522,7 +522,13 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         if (getenv("G9_MOE_PROF")) {
             fprintf(stderr, "q4-prefill moe-j: gate %.1f ms, up %.1f ms, down %.1f ms, shared+out %.1f ms\n",
                     g_moe_j_ms[0], g_moe_j_ms[1], g_moe_j_ms[2], g_moe_j_ms[3]);
-            for (int i = 0; i < 4; ++i) g_moe_j_ms[i] = 0;
+            static const char * rn[] = {"gate", "up", "down"};
+            for (int r = 0; r < 3; ++r)
+                for (int t = 0; t < 64; ++t)
+                    if (g_moe_rt_n[r][t])
+                        fprintf(stderr, "moe-by-type: %s %s: %.1f ms / %ld calls (%.2f ms a call)\n",
+                                rn[r], ggml_type_name((ggml_type) t), g_moe_rt_ms[r][t], g_moe_rt_n[r][t], g_moe_rt_ms[r][t] / g_moe_rt_n[r][t]);
+            for (int i = 0; i < 4; ++i) { g_moe_j_ms[i] = 0; for (int t = 0; t < 64; ++t) { g_moe_rt_ms[i][t] = 0; g_moe_rt_n[i][t] = 0; } }
         }
     }
     return logits_.as<float>();
