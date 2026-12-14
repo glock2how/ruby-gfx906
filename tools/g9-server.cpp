@@ -92,6 +92,7 @@ struct GenReq {
     // Inkling, tool_choice required: a text block, or a second thinking block, opens a tool block instead
     int32_t ink_call = -1, ink_text = -1, ink_think = -1;   // <|content_invoke_tool_json|>, <|content_text|>, <|content_thinking|>
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
+    std::shared_ptr<std::atomic<bool>> gone;   // streaming: set by the writer when the client is gone; checked at chunk/step boundaries
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
@@ -309,7 +310,7 @@ public:
             m_->yield_fn = [this](bool in_chunk) { breathe(in_chunk); };
             m_->yield_want = [this] { return !decoding().empty(); };
         }
-        m_->pf_hook = [](int np) { pf_mark(np); };
+        m_->pf_hook = [this](int np) { pf_mark(np); pf_gone_check(cur_rs_); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -435,7 +436,7 @@ private:
         Job & j = *S.job;
         GenOut & out = j.out;
         if (S.done) return false;
-        if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
+        if (j.cancel || (j.r.gone && j.r.gone->load())) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
         if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
             std::vector<float> lg(m_->n_vocab());
@@ -1271,7 +1272,7 @@ private:
             rd_.reset(); return;
         }
         rd_->set_cus(rd_cus_);
-        rd_->pf_hook = [](int np) { pf_mark(np); };
+        rd_->pf_hook = [this](int np) { pf_mark(np); pf_gone_check(rd_slot_); };
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
         rd_->yield_want = [this] {   // between two layers
@@ -1852,7 +1853,7 @@ private:
         GenOut & out = j.out;
         const GenReq & r = j.r;
         if (S.done) return false;
-        if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
+        if (j.cancel || (r.gone && r.gone->load())) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
         out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
