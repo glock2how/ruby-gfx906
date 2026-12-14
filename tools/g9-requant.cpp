@@ -71,7 +71,7 @@ int main(int argc, char ** argv) {
         t.dims.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) rd(fi, &t.dims[d], 8);
         rd(fi, &t.type, 4); rd(fi, &t.offset, 8);
-        if (t.type >= GGML_TYPE_COUNT || nd < 2) { fprintf(stderr, "bad tensor desc %s: type %u nd %u\n", t.name.c_str(), t.type, nd); return 1; }
+        if (t.type >= GGML_TYPE_COUNT || nd < 1) { fprintf(stderr, "bad tensor desc %s: type %u nd %u\n", t.name.c_str(), t.type, nd); return 1; }
     }
     long hdr_end = std::ftell(fi);
 
