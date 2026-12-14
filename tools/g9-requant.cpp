@@ -38,6 +38,8 @@ static uint64_t nbytes(const Tensor & t, uint32_t ty) {
 static uint64_t desc_len(const Tensor & t) { return 8 + t.name.size() + 4 + 8 * t.dims.size() + 4 + 8; }
 
 int main(int argc, char ** argv) {
+    setvbuf(stdout, nullptr, _IONBF, NULL);
+    setvbuf(stderr, nullptr, _IONBF, NULL);
     if (argc < 4) { fprintf(stderr, "usage: %s IN.gguf OUT.gguf TARGET_TYPE [--from t1,t2,...]\n", argv[0]); return 1; }
     const char * in_path = argv[1], * out_path = argv[2], * tgt_name = argv[3];
     std::set<std::string> from = { "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s" };
@@ -51,6 +53,7 @@ int main(int argc, char ** argv) {
     if (tgt == GGML_TYPE_COUNT) { fprintf(stderr, "unknown target type %s\n", tgt_name); return 1; }
     const struct ggml_type_traits * TT = ggml_get_type_traits(tgt);
     if (!TT->is_quantized || !TT->from_float_ref) { fprintf(stderr, "target %s is not a quantizable block type\n", tgt_name); return 1; }
+    ggml_quantize_init(tgt);   // IQ lattices / tables must be ready before from_float_ref
 
     std::FILE * fi = std::fopen(in_path, "rb");
     if (!fi) { perror(in_path); return 1; }
@@ -68,6 +71,7 @@ int main(int argc, char ** argv) {
         t.dims.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) rd(fi, &t.dims[d], 8);
         rd(fi, &t.type, 4); rd(fi, &t.offset, 8);
+        if (t.type >= GGML_TYPE_COUNT || nd < 2) { fprintf(stderr, "bad tensor desc %s: type %u nd %u\n", t.name.c_str(), t.type, nd); return 1; }
     }
     long hdr_end = std::ftell(fi);
 
