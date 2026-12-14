@@ -41,6 +41,10 @@ static uint64_t nbytes(uint64_t n, uint32_t ty) {
 static uint64_t desc_len(const Tensor & t) { return 8 + t.name.size() + 4 + 8 * t.dims.size() + 4 + 8; }
 
 static const size_t CHUNK_EL = 4u << 20;   // floats per chunk (~16 MB)
+static uint64_t g_delta = 0;              // some GGUF writers store offsets relative to the data section;
+                                          // calibrated below so that true offset = descriptor offset + g_delta
+
+static uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
 // dequantize one tensor in chunks; returns true if all values finite (fills nothing else)
 static bool validate(std::FILE * fi, const Tensor & t) {
@@ -51,7 +55,7 @@ static bool validate(std::FILE * fi, const Tensor & t) {
     uint64_t rpc = std::max<uint64_t>(1, CHUNK_EL / K);
     std::vector<uint8_t> sb(rpc * row_src);
     std::vector<float> xf(rpc * K);
-    std::fseek(fi, t.offset, SEEK_SET);
+    std::fseek(fi, t.offset + g_delta, SEEK_SET);
     uint64_t done = 0;
     while (done < rows) {
         uint64_t cr = std::min<uint64_t>(rpc, rows - done);
@@ -70,8 +74,23 @@ static bool validate(std::FILE * fi, const Tensor & t) {
     return true;
 }
 
+// calibrate g_delta: try data-section bases right after the descriptors (various alignments);
+// the first base under which the first candidate tensor dequantizes finitely wins
+static bool calibrate_delta(std::FILE * fi, const std::vector<Tensor> & ts, const std::vector<char> & conv, uint64_t hdr_end) {
+    size_t first = ts.size();
+    for (size_t i = 0; i < ts.size(); ++i) if (conv[i]) { first = i; break; }
+    if (first == ts.size()) return true;
+    static const uint64_t ALIGNMENTS[] = { 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 1u << 16, 1u << 20 };
+    for (uint64_t a : ALIGNMENTS) {
+        g_delta = align_up(hdr_end, a);
+        if (validate(fi, ts[first])) { printf("calibrated: data base %llu (alignment %llu)\n", (unsigned long long) g_delta, (unsigned long long) a); return true; }
+    }
+    fprintf(stderr, "calibration failed: no alignment gives finite dequant for %s\n", ts[first].name.c_str());
+    return false;
+}
+
 static void copy_verbatim(std::FILE * fi, std::FILE * fo, uint64_t offset, uint64_t bytes) {
-    std::fseek(fi, offset, SEEK_SET);
+    std::fseek(fi, offset + g_delta, SEEK_SET);
     std::vector<char> tmp(std::min<uint64_t>(bytes, 1u << 24));
     uint64_t left = bytes;
     while (left) { uint64_t c = std::min<uint64_t>(left, tmp.size()); rd(fi, tmp.data(), c); std::fwrite(tmp.data(), 1, c, fo); left -= c; }
@@ -128,7 +147,8 @@ int main(int argc, char ** argv) {
         }
         conv[i] = 1;
     }
-    // validation pass
+    // validation pass (offsets may be relative to the data section - calibrate first)
+    if (!calibrate_delta(fi, ts, conv, (uint64_t) hdr_end)) return 1;
     int n_conv = 0, n_skip = 0;
     uint64_t bytes_in = 0, bytes_out = 0;
     for (size_t i = 0; i < ntch; ++i) if (conv[i]) {
@@ -188,7 +208,7 @@ int main(int argc, char ** argv) {
         uint64_t rpc = std::max<uint64_t>(1, CHUNK_EL / K);
         xf.resize(rpc * K); yb.resize(rpc * row_dst);
         std::vector<uint8_t> sb(rpc * row_src);
-        std::fseek(fi, ts[i].offset, SEEK_SET);
+        std::fseek(fi, ts[i].offset + g_delta, SEEK_SET);
         uint64_t done = 0;
         while (done < rows) {
             uint64_t cr = std::min<uint64_t>(rpc, rows - done);
