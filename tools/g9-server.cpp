@@ -519,6 +519,7 @@ private:
     const float * read(int s, Qwen35 & m) {
         const bool own_m = &m == m_.get();
         Slot & S = S_[s];
+        cur_rs_ = s;
         Job & j = *S.job;
         GenOut & out = j.out;
         const std::vector<int32_t> & T = j.T;
@@ -1413,6 +1414,14 @@ private:
     std::condition_variable rcv_;
     bool rd_go_ = false, rstop_ = false, rd_done_ = false;   // rd_done_: under qm_
     int rd_slot_ = -1, rd_cus_ = 40;       // the slot lent to it (-1: idle)
+    int cur_rs_ = -1;                      // the slot read() is working on now (the main pf_hook's gone check)
+    void pf_gone_check(int s) {            // client gone mid-prefill: abort at the next chunk boundary
+        if (s < 0 || s >= (int) S_.size()) return;
+        Slot & SL = S_[s];
+        if (!SL.job) return;
+        auto g = SL.job->r.gone;
+        if (g && g->load()) throw std::runtime_error("client gone");
+    }
     const float * rd_row_ = nullptr;
     std::string rd_err_;
     size_t rd_total_ = 0;
@@ -2827,6 +2836,7 @@ int main(int argc, char ** argv) {
             }
             return json{{"content", c}};
         };
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
@@ -2843,7 +2853,7 @@ int main(int argc, char ** argv) {
         res.set_chunked_content_provider("text/event-stream", [&eng, p, id, created, alias, usage, timings, want_lp, lp_json](size_t, httplib::DataSink & sink) {
             // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
-            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping));
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping), ":\n\n", p.g.gone);
             auto send = [&](const json & j) { return ka.write("data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             auto chunk = [&](const json & delta, const json & fin) {
                 return json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias},
@@ -2963,6 +2973,7 @@ int main(int argc, char ** argv) {
                 } else p = prepare(o);
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
@@ -3088,6 +3099,7 @@ int main(int argc, char ** argv) {
             for (auto & s : user_stops) if (s == o.stop_word) return s;
             return "";
         };
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }
