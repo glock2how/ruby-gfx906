@@ -2088,6 +2088,12 @@ struct Metrics {
     int pf_total = 0, pf_slot = -1, pf_base = 0, pf_done = 0;
     double pf_rate = 0.0, pf_t0 = 0.0;   // pf_t0: steady_clock seconds at pf_begin (elapsed = now - pf_t0)
     bool pf_active = false, pf_base_set = false;
+    // per-slot copies of the same state (labeled gauges ruby_prefill_*{slot="N"}); the unlabeled
+    // gauges above stay exactly as they were, so old consumers see no change
+    static constexpr int PF_SLOTS = 16;
+    bool pf_act_s[PF_SLOTS] = {};
+    int pf_tot_s[PF_SLOTS] = {}, pf_done_s[PF_SLOTS] = {};
+    double pf_rate_s[PF_SLOTS] = {};
 };
 static Metrics g_met;
 // engine side: call from the engine thread only
@@ -2097,6 +2103,10 @@ static void pf_begin(int slot, int total, double rate_hint) {
     g_met.pf_rate = rate_hint > 0 ? rate_hint : 1200.0;   // until the first chunk boundary measures the real one
     g_met.pf_t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     g_met.pf_base_set = false; g_met.pf_active = true;
+    if (slot >= 0 && slot < Metrics::PF_SLOTS) {
+        g_met.pf_act_s[slot] = true; g_met.pf_tot_s[slot] = g_met.pf_total; g_met.pf_done_s[slot] = 0;
+        g_met.pf_rate_s[slot] = g_met.pf_rate;
+    }
 }
 static void pf_mark(int n_past) {   // chunk boundary: done = tokens fed since the first boundary
     std::lock_guard<std::mutex> lk(g_met.pf_mu);
@@ -2104,10 +2114,15 @@ static void pf_mark(int n_past) {   // chunk boundary: done = tokens fed since t
     if (!g_met.pf_base_set) { g_met.pf_base = n_past; g_met.pf_base_set = true; return; }
     g_met.pf_done = n_past - g_met.pf_base;
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - g_met.pf_t0;
-    if (el > 0 && g_met.pf_done > 0) g_met.pf_rate = (double) g_met.pf_done / el;
+    if (el > 0 && g_met.pf_done > 0) {
+        g_met.pf_rate = (double) g_met.pf_done / el;
+        int s = g_met.pf_slot;
+        if (s >= 0 && s < Metrics::PF_SLOTS && g_met.pf_act_s[s]) { g_met.pf_done_s[s] = g_met.pf_done; g_met.pf_rate_s[s] = g_met.pf_rate; }
+    }
 }
 static void pf_end() {
     std::lock_guard<std::mutex> lk(g_met.pf_mu);
+    if (g_met.pf_slot >= 0 && g_met.pf_slot < Metrics::PF_SLOTS) g_met.pf_act_s[g_met.pf_slot] = false;
     g_met.pf_active = false; g_met.pf_slot = -1;
 }
 // metrics side: what to publish (0..1 progress, tokens done, tokens total, tok/s, slot)
@@ -2459,6 +2474,26 @@ int main(int argc, char ** argv) {
             put("ruby_prefill_tokens_total", "gauge", "Prompt tokens to read of the current request (0: idle).", total);
             put("ruby_prefill_tok_s", "gauge", "Pre-fill rate of the current request (tok/s, last measured).", rate);
             put("ruby_prefill_slot", "gauge", "Slot reading a prompt (-1: none).", slot);
+        }
+        {
+            // per-slot labeled gauges: what each slot is doing right now (old unlabeled ones above unchanged)
+            std::lock_guard<std::mutex> lk(g_met.pf_mu);
+            int nsl = std::min(eng.n_slots(), Metrics::PF_SLOTS);
+            for (int s = 0; s < nsl; ++s) {
+                char nm[64]; double prog = 0, rate = 0; int done = 0, tot = 0;
+                if (g_met.pf_act_s[s] && g_met.pf_tot_s[s] > 0) {
+                    done = g_met.pf_done_s[s]; tot = g_met.pf_tot_s[s]; rate = g_met.pf_rate_s[s];
+                    prog = std::min(1.0, (double) done / tot);
+                }
+                snprintf(nm, sizeof nm, "ruby_prefill_progress{slot=\"%d\"}", s);
+                put(nm, "gauge", "Pre-fill progress 0..1 of slot.", prog);
+                snprintf(nm, sizeof nm, "ruby_prefill_tok_s{slot=\"%d\"}", s);
+                put(nm, "gauge", "Pre-fill rate of slot (tok/s).", rate);
+                snprintf(nm, sizeof nm, "ruby_prefill_tokens_done{slot=\"%d\"}", s);
+                put(nm, "gauge", "Tokens read by slot.", (double) done);
+                snprintf(nm, sizeof nm, "ruby_prefill_tokens_total{slot=\"%d\"}", s);
+                put(nm, "gauge", "Tokens to read by slot.", (double) tot);
+            }
         }
         put("ruby_ctx_tokens", "gauge", "Context length of a slot.", n_ctx);
         put("ruby_slots", "gauge", "Slots.", eng.n_slots());
