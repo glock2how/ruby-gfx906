@@ -1295,6 +1295,7 @@ private:
                 catch (const std::exception & e) { rd_->drop_n(); rd_err_ = e.what()[0] ? e.what() : "prefill failed"; }
                 rd_->set_cus(rd_cus_);
                 G9_CK(hipStreamSynchronize(rd_->stream()));
+                pf_end();   // the reader finished this prompt (ok or failed)
                 if (rd_fr_) { fprintf(stderr, "g9-server: the reader holds %.2f GB of VRAM after its first prompt, %.2f GB free\n", (rd_fr_ - std::min(rd_fr_, device_free_bytes())) / 1e9, device_free_bytes() / 1e9); rd_fr_ = 0; }
                 { std::lock_guard<std::mutex> lk(qm_); rd_done_ = true; }
                 qcv_.notify_one();
@@ -1312,6 +1313,7 @@ private:
         S.reading = true;
         rd_total_ = S.job->T.size(); rd_left_ = S.need;
         rd_slot_ = s;
+        pf_begin(s, (int) S.need, last_pf_rate_);   // live prefill gauges while the reader works
         { std::lock_guard<std::mutex> lk(rmu_); rd_go_ = true; }
         rcv_.notify_one();
         sw_.end([] { return "handing a prompt to the reader"; });
