@@ -308,9 +308,9 @@ public:
         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
         if (sched_ && n_slots > 1) {
             m_->yield_fn = [this](bool in_chunk) { breathe(in_chunk); };
-            m_->yield_want = [this] { return !decoding().empty(); };
+        m_->yield_want = [this] { gone_check(cur_rs_); return !decoding().empty(); };
         }
-        m_->pf_hook = [this](int np) { pf_mark(np); pf_gone_check(cur_rs_); };
+        m_->pf_hook = [](int np) { pf_mark(np); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -1272,10 +1272,11 @@ private:
             rd_.reset(); return;
         }
         rd_->set_cus(rd_cus_);
-        rd_->pf_hook = [this](int np) { pf_mark(np); pf_gone_check(rd_slot_); };
+        rd_->pf_hook = [](int np) { pf_mark(np); };
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
         rd_->yield_want = [this] {   // between two layers
+            gone_check(rd_slot_);
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
             rd_left_ = rd_total_ - std::min(rd_total_, (size_t) rd_->n_past());
             return false;
@@ -1416,7 +1417,7 @@ private:
     bool rd_go_ = false, rstop_ = false, rd_done_ = false;   // rd_done_: under qm_
     int rd_slot_ = -1, rd_cus_ = 40;       // the slot lent to it (-1: idle)
     int cur_rs_ = -1;                      // the slot read() is working on now (the main pf_hook's gone check)
-    void pf_gone_check(int s) {            // client gone mid-prefill: abort at the next chunk boundary
+    void gone_check(int s) {               // client gone mid-prefill: abort at the next layer boundary
         if (s < 0 || s >= (int) S_.size()) return;
         Slot & SL = S_[s];
         if (!SL.job) return;
