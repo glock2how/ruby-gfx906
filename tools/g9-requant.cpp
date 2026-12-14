@@ -4,6 +4,8 @@
 // Two passes: (1) validate every candidate by dequantizing and checking finiteness (tensors with
 // non-finite values are skipped and copied verbatim), (2) write descriptors + data with final sizes.
 // Rows are dims[0] long (the engine's K convention); metadata and non-converted tensors copy verbatim.
+// Some writers store tensor offsets relative to the data section start - calibrated automatically.
+// Validation and conversion run in parallel across tensors (OpenMP); output writing is sequential.
 #include "ggml.h"
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +16,7 @@
 #include <vector>
 #include <set>
 #include <algorithm>
+#include <omp.h>
 
 static void rd(std::FILE * f, void * p, size_t n) { if (n && std::fread(p, 1, n, f) != n) { fprintf(stderr, "short read\n"); exit(1); } }
 static std::string rstr(std::FILE * f) { uint64_t n; rd(f, &n, 8); std::string s(n, '\0'); rd(f, &s[0], n); return s; }
@@ -41,13 +44,14 @@ static uint64_t nbytes(uint64_t n, uint32_t ty) {
 static uint64_t desc_len(const Tensor & t) { return 8 + t.name.size() + 4 + 8 * t.dims.size() + 4 + 8; }
 
 static const size_t CHUNK_EL = 4u << 20;   // floats per chunk (~16 MB)
-static uint64_t g_delta = 0;              // some GGUF writers store offsets relative to the data section;
-                                          // calibrated below so that true offset = descriptor offset + g_delta
+static uint64_t g_delta = 0;              // true offset = descriptor offset + g_delta (relative-offset writers)
 
 static uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
-// dequantize one tensor in chunks; returns true if all values finite (fills nothing else)
-static bool validate(std::FILE * fi, const Tensor & t) {
+// dequantize one tensor in chunks from its own handle; true iff all values finite
+static bool validate(const char * path, const Tensor & t) {
+    std::FILE * f = std::fopen(path, "rb");
+    if (!f) return false;
     int64_t K = t.dims[0];
     uint64_t rows = params(t) / K;
     const struct ggml_type_traits * ST = ggml_get_type_traits((ggml_type) t.type);
@@ -55,45 +59,41 @@ static bool validate(std::FILE * fi, const Tensor & t) {
     uint64_t rpc = std::max<uint64_t>(1, CHUNK_EL / K);
     std::vector<uint8_t> sb(rpc * row_src);
     std::vector<float> xf(rpc * K);
-    std::fseek(fi, t.offset + g_delta, SEEK_SET);
+    std::fseek(f, t.offset + g_delta, SEEK_SET);
     uint64_t done = 0;
+    bool ok = true;
     while (done < rows) {
         uint64_t cr = std::min<uint64_t>(rpc, rows - done);
-        rd(fi, sb.data(), cr * row_src);
-        for (uint64_t r = 0; r < cr; ++r) {
+        rd(f, sb.data(), cr * row_src);
+        for (uint64_t r = 0; r < cr && ok; ++r) {
             ST->to_float(sb.data() + r * row_src, xf.data() + r * K, K);
             for (uint64_t e = 0; e < K; ++e)
                 if (!std::isfinite(xf[r * K + e])) {
                     fprintf(stderr, "SKIP %s: non-finite (%g) at row %llu elem %llu after %s dequant\n",
                             t.name.c_str(), xf[r * K + e], (unsigned long long)(done + r), (unsigned long long) e, ggml_type_name((ggml_type) t.type));
-                    return false;
+                    ok = false; break;
                 }
         }
         done += cr;
+        if (!ok) break;
     }
-    return true;
+    std::fclose(f);
+    return ok;
 }
 
 // calibrate g_delta: try data-section bases right after the descriptors (various alignments);
 // the first base under which the first candidate tensor dequantizes finitely wins
-static bool calibrate_delta(std::FILE * fi, const std::vector<Tensor> & ts, const std::vector<char> & conv, uint64_t hdr_end) {
+static bool calibrate_delta(const char * path, const std::vector<Tensor> & ts, const std::vector<char> & conv, uint64_t hdr_end) {
     size_t first = ts.size();
     for (size_t i = 0; i < ts.size(); ++i) if (conv[i]) { first = i; break; }
     if (first == ts.size()) return true;
     static const uint64_t ALIGNMENTS[] = { 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 1u << 16, 1u << 20 };
     for (uint64_t a : ALIGNMENTS) {
         g_delta = align_up(hdr_end, a);
-        if (validate(fi, ts[first])) { printf("calibrated: data base %llu (alignment %llu)\n", (unsigned long long) g_delta, (unsigned long long) a); return true; }
+        if (validate(path, ts[first])) { printf("calibrated: data base %llu (alignment %llu)\n", (unsigned long long) g_delta, (unsigned long long) a); return true; }
     }
     fprintf(stderr, "calibration failed: no alignment gives finite dequant for %s\n", ts[first].name.c_str());
     return false;
-}
-
-static void copy_verbatim(std::FILE * fi, std::FILE * fo, uint64_t offset, uint64_t bytes) {
-    std::fseek(fi, offset + g_delta, SEEK_SET);
-    std::vector<char> tmp(std::min<uint64_t>(bytes, 1u << 24));
-    uint64_t left = bytes;
-    while (left) { uint64_t c = std::min<uint64_t>(left, tmp.size()); rd(fi, tmp.data(), c); std::fwrite(tmp.data(), 1, c, fo); left -= c; }
 }
 
 int main(int argc, char ** argv) {
@@ -147,17 +147,17 @@ int main(int argc, char ** argv) {
         }
         conv[i] = 1;
     }
-    // validation pass (offsets may be relative to the data section - calibrate first)
-    if (!calibrate_delta(fi, ts, conv, (uint64_t) hdr_end)) return 1;
+    // calibration + validation (parallel over tensors)
+    if (!calibrate_delta(in_path, ts, conv, (uint64_t) hdr_end)) return 1;
+    #pragma omp parallel for schedule(dynamic)
+    for (size_t i = 0; i < ntch; ++i) if (conv[i]) good[i] = validate(in_path, ts[i]) ? 1 : 0;
     int n_conv = 0, n_skip = 0;
     uint64_t bytes_in = 0, bytes_out = 0;
     for (size_t i = 0; i < ntch; ++i) if (conv[i]) {
         ++n_conv; bytes_in += nbytes(params(ts[i]), ts[i].type);
-        if (!validate(fi, ts[i])) { good[i] = 0; ++n_skip; continue; }
-        bytes_out += nbytes(params(ts[i]), (uint32_t) tgt);
-        // note: skipped tensors keep their original size in bytes_out accounting below
+        if (good[i]) { bytes_out += nbytes(params(ts[i]), (uint32_t) tgt); }
+        else { ++n_skip; bytes_out += nbytes(params(ts[i]), ts[i].type); }
     }
-    for (size_t i = 0; i < ntch; ++i) if (conv[i] && !good[i]) bytes_out += nbytes(params(ts[i]), ts[i].type);
     printf("candidates %d, validated %d, skipped %d: %.2f GB -> %.2f GB\n", n_conv, n_conv - n_skip, n_skip, bytes_in / 1e9, bytes_out / 1e9);
     if (!n_conv) { fprintf(stderr, "nothing to convert\n"); return 1; }
 
@@ -171,7 +171,7 @@ int main(int argc, char ** argv) {
         std::fwrite(mb.data(), 1, mb.size(), fo);
     }
 
-    // descriptors + layout with final types/sizes
+    // descriptors + layout with final types/sizes (absolute offsets in the output)
     uint64_t desc_size = 0;
     for (size_t i = 0; i < ntch; ++i) desc_size += desc_len(ts[i]);
     const uint64_t ALIGN = 32;
@@ -196,29 +196,43 @@ int main(int argc, char ** argv) {
     uint64_t pos = (uint64_t) hdr_end + B.v.size();
     if (pos < data_start) { std::vector<char> z(data_start - pos, 0); std::fwrite(z.data(), 1, z.size(), fo); }
 
-    // data section
-    std::vector<float> xf; std::vector<uint8_t> yb;
+    // conversion (parallel over tensors, per-thread handles, results buffered in RAM)
+    std::vector<std::vector<uint8_t>> tbuf(ntch);
+    #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < ntch; ++i) {
-        const Out & o = outs[i];
-        if (!(conv[i] && good[i])) { copy_verbatim(fi, fo, ts[i].offset, o.bytes); continue; }
+        if (!(conv[i] && good[i])) continue;
+        std::FILE * f = std::fopen(in_path, "rb");
+        if (!f) { fprintf(stderr, "open failed %s\n", in_path); continue; }
         int64_t K = ts[i].dims[0];
         uint64_t rows = params(ts[i]) / K;
         const struct ggml_type_traits * ST = ggml_get_type_traits((ggml_type) ts[i].type);
         uint64_t row_src = K * ST->type_size / ST->blck_size, row_dst = K * TT->type_size / TT->blck_size;
         uint64_t rpc = std::max<uint64_t>(1, CHUNK_EL / K);
-        xf.resize(rpc * K); yb.resize(rpc * row_dst);
-        std::vector<uint8_t> sb(rpc * row_src);
-        std::fseek(fi, ts[i].offset + g_delta, SEEK_SET);
+        std::vector<float> xf(rpc * K); std::vector<uint8_t> yb(rpc * row_dst), sb(rpc * row_src);
+        std::fseek(f, ts[i].offset + g_delta, SEEK_SET);
         uint64_t done = 0;
         while (done < rows) {
             uint64_t cr = std::min<uint64_t>(rpc, rows - done);
-            rd(fi, sb.data(), cr * row_src);
+            rd(f, sb.data(), cr * row_src);
             for (uint64_t r = 0; r < cr; ++r) ST->to_float(sb.data() + r * row_src, xf.data() + r * K, K);
             for (uint64_t r = 0; r < cr; ++r) TT->from_float_ref(xf.data() + r * K, yb.data() + r * row_dst, K);
-            std::fwrite(yb.data(), 1, cr * row_dst, fo);
+            tbuf[i].insert(tbuf[i].end(), yb.begin(), yb.begin() + cr * row_dst);
             done += cr;
         }
-        printf("  converted %s %s -> %s (%.2fG params)\n", ts[i].name.c_str(), ggml_type_name((ggml_type) ts[i].type), tgt_name, params(ts[i]) / 1e9);
+        std::fclose(f);
+    }
+    // sequential write: converted buffers + verbatim copies
+    for (size_t i = 0; i < ntch; ++i) {
+        const Out & o = outs[i];
+        if (conv[i] && good[i]) {
+            std::fwrite(tbuf[i].data(), 1, tbuf[i].size(), fo);
+            printf("  converted %s %s -> %s (%.2fG params)\n", ts[i].name.c_str(), ggml_type_name((ggml_type) ts[i].type), tgt_name, params(ts[i]) / 1e9);
+        } else {
+            std::fseek(fi, ts[i].offset + g_delta, SEEK_SET);
+            std::vector<char> tmp(std::min<uint64_t>(o.bytes, 1u << 24));
+            uint64_t left = o.bytes;
+            while (left) { uint64_t c = std::min<uint64_t>(left, tmp.size()); rd(fi, tmp.data(), c); std::fwrite(tmp.data(), 1, c, fo); left -= c; }
+        }
     }
     std::fclose(fi); std::fclose(fo);
     printf("wrote %s\n", out_path);
