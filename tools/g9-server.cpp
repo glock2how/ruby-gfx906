@@ -2108,16 +2108,29 @@ static void pf_begin(int slot, int total, double rate_hint) {
         g_met.pf_rate_s[slot] = g_met.pf_rate;
     }
 }
-static void pf_mark(int n_past) {   // chunk boundary: done = tokens fed since the first boundary
+static void pf_mark(int n_past) {   // chunk boundary: rate = tokens since last chunk / time since last chunk (windowed)
+    static double last_n = 0, last_t = 0;  // previous chunk boundary for windowed rate
     std::lock_guard<std::mutex> lk(g_met.pf_mu);
     if (!g_met.pf_active) return;
-    if (!g_met.pf_base_set) { g_met.pf_base = n_past; g_met.pf_base_set = true; return; }
+    if (!g_met.pf_base_set) {
+        g_met.pf_base = n_past;
+        last_n = n_past;
+        last_t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        g_met.pf_base_set = true;
+        return;
+    }
     g_met.pf_done = n_past - g_met.pf_base;
-    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - g_met.pf_t0;
-    if (el > 0 && g_met.pf_done > 0) {
-        g_met.pf_rate = (double) g_met.pf_done / el;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now > last_t && n_past > last_n) {
+        double rate = (double) (n_past - last_n) / (now - last_t);
+        g_met.pf_rate = rate;
+        last_n = n_past;
+        last_t = now;
         int s = g_met.pf_slot;
-        if (s >= 0 && s < Metrics::PF_SLOTS && g_met.pf_act_s[s]) { g_met.pf_done_s[s] = g_met.pf_done; g_met.pf_rate_s[s] = g_met.pf_rate; }
+        if (s >= 0 && s < Metrics::PF_SLOTS && g_met.pf_act_s[s]) {
+            g_met.pf_done_s[s] = g_met.pf_done;
+            g_met.pf_rate_s[s] = rate;
+        }
     }
 }
 static void pf_end() {
