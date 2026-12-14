@@ -432,6 +432,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
 const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, V = c.n_vocab, HW = c.hcw();
+    auto prof_t0 = std::chrono::steady_clock::now();   // G9_GEMM_PROF: total prefill wall time
     if (n < 1) throw std::runtime_error("qwen4: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     auto pairs = [&](const float * hrows, int k, const int32_t * tk, int p0) {   // MTP pairs (h_{j-1}, x_j), h rows HW wide
@@ -492,6 +493,17 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         kvh_flush();
     }
     last_n_ = 0;
+    if (getenv("G9_GEMM_PROF")) {   // the generic prefill's split print is unreachable here (qwen4 branches out early)
+        G9_CK(hipStreamSynchronize(st_));
+        double tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_t0).count();
+        fprintf(stderr, "q4-prefill: %d tokens, %.1f ms total, convert/dequant %.1f ms, gemm %.1f ms, rest %.1f ms\n",
+                n, tot, gemm_->dq_ms, gemm_->mm_ms, tot - gemm_->dq_ms - gemm_->mm_ms);
+        gemm_->dq_ms = gemm_->mm_ms = 0;
+        if (alt_gemm_) {
+            fprintf(stderr, "q4-prefill alt_gemm: convert/dequant %.1f ms, gemm %.1f ms\n", alt_gemm_->dq_ms, alt_gemm_->mm_ms);
+            alt_gemm_->dq_ms = alt_gemm_->mm_ms = 0;
+        }
+    }
     return logits_.as<float>();
 }
 
