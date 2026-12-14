@@ -87,6 +87,7 @@ g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-requant)   # offline GGUF expert-tensor promotion (low-bit -> finer type)
+g9_tool(g9-expcmp)    # numerical diff of same-name tensors between two GGUF files
 g9_tool(g9-dqtest)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
