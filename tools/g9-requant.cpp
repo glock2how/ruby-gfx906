@@ -1,7 +1,9 @@
 // g9-requant: offline GGUF expert-tensor promotion — dequantize low-bit expert tensors and re-quantize
 // them into a finer type, rewriting the file. Engine code untouched; the result is a plain GGUF.
 // usage: g9-requant IN.gguf OUT.gguf TARGET_TYPE [--from iq2_s,iq2_xs,...]
-// Rows are dims[0] long (the engine's K convention); metadata and all other tensors are copied verbatim.
+// Two passes: (1) validate every candidate by dequantizing and checking finiteness (tensors with
+// non-finite values are skipped and copied verbatim), (2) write descriptors + data with final sizes.
+// Rows are dims[0] long (the engine's K convention); metadata and non-converted tensors copy verbatim.
 #include "ggml.h"
 #include <cstdio>
 #include <cstdlib>
@@ -29,14 +31,51 @@ static void skip_val(std::FILE * f, uint32_t t) {
 }
 
 struct Tensor { std::string name; std::vector<uint64_t> dims; uint32_t type; uint64_t offset; };
-struct Out { Tensor t; uint64_t off; uint64_t bytes; };
+struct Out { uint32_t type; uint64_t off; uint64_t bytes; };
 
 static uint64_t params(const Tensor & t) { uint64_t n = 1; for (auto d : t.dims) n *= d; return n; }
-static uint64_t nbytes(const Tensor & t, uint32_t ty) {
+static uint64_t nbytes(uint64_t n, uint32_t ty) {
     const struct ggml_type_traits * T = ggml_get_type_traits((ggml_type) ty);
-    return params(t) * T->type_size / T->blck_size;
+    return n * T->type_size / T->blck_size;
 }
 static uint64_t desc_len(const Tensor & t) { return 8 + t.name.size() + 4 + 8 * t.dims.size() + 4 + 8; }
+
+static const size_t CHUNK_EL = 4u << 20;   // floats per chunk (~16 MB)
+
+// dequantize one tensor in chunks; returns true if all values finite (fills nothing else)
+static bool validate(std::FILE * fi, const Tensor & t) {
+    int64_t K = t.dims[0];
+    uint64_t rows = params(t) / K;
+    const struct ggml_type_traits * ST = ggml_get_type_traits((ggml_type) t.type);
+    uint64_t row_src = K * ST->type_size / ST->blck_size;
+    uint64_t rpc = std::max<uint64_t>(1, CHUNK_EL / K);
+    std::vector<uint8_t> sb(rpc * row_src);
+    std::vector<float> xf(rpc * K);
+    std::fseek(fi, t.offset, SEEK_SET);
+    uint64_t done = 0;
+    while (done < rows) {
+        uint64_t cr = std::min<uint64_t>(rpc, rows - done);
+        rd(fi, sb.data(), cr * row_src);
+        for (uint64_t r = 0; r < cr; ++r) {
+            ST->to_float(sb.data() + r * row_src, xf.data() + r * K, K);
+            for (uint64_t e = 0; e < K; ++e)
+                if (!std::isfinite(xf[r * K + e])) {
+                    fprintf(stderr, "SKIP %s: non-finite (%g) at row %llu elem %llu after %s dequant\n",
+                            t.name.c_str(), xf[r * K + e], (unsigned long long)(done + r), (unsigned long long) e, ggml_type_name((ggml_type) t.type));
+                    return false;
+                }
+        }
+        done += cr;
+    }
+    return true;
+}
+
+static void copy_verbatim(std::FILE * fi, std::FILE * fo, uint64_t offset, uint64_t bytes) {
+    std::fseek(fi, offset, SEEK_SET);
+    std::vector<char> tmp(std::min<uint64_t>(bytes, 1u << 24));
+    uint64_t left = bytes;
+    while (left) { uint64_t c = std::min<uint64_t>(left, tmp.size()); rd(fi, tmp.data(), c); std::fwrite(tmp.data(), 1, c, fo); left -= c; }
+}
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, NULL);
@@ -54,7 +93,7 @@ int main(int argc, char ** argv) {
     if (tgt == GGML_TYPE_COUNT) { fprintf(stderr, "unknown target type %s\n", tgt_name); return 1; }
     const struct ggml_type_traits * TT = ggml_get_type_traits(tgt);
     if (!TT->is_quantized || !TT->from_float_ref) { fprintf(stderr, "target %s is not a quantizable block type\n", tgt_name); return 1; }
-    ggml_quantize_init(tgt);   // IQ lattices / tables must be ready before from_float_ref
+    ggml_quantize_init(tgt);
 
     std::FILE * fi = std::fopen(in_path, "rb");
     if (!fi) { perror(in_path); return 1; }
@@ -76,8 +115,8 @@ int main(int argc, char ** argv) {
     }
     long hdr_end = std::ftell(fi);
 
-    std::vector<char> conv(ntch, 0);
-    uint64_t n_conv = 0, bytes_in = 0, bytes_out = 0;
+    // candidates
+    std::vector<char> conv(ntch, 0), good(ntch, 1);
     for (size_t i = 0; i < ntch; ++i) {
         const Tensor & t = ts[i];
         if (t.name.find("_exps.weight") == std::string::npos || t.name.find("shexp") != std::string::npos) continue;
@@ -87,11 +126,19 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "skip %s: dims[0]=%llu not a multiple of block sizes\n", t.name.c_str(), (unsigned long long) t.dims[0]);
             continue;
         }
-        conv[i] = 1; ++n_conv;
-        bytes_in += nbytes(t, t.type); bytes_out += nbytes(t, (uint32_t) tgt);
+        conv[i] = 1;
     }
-    printf("converting %llu/%llu tensors to %s: %.2f GB -> %.2f GB\n",
-           (unsigned long long) n_conv, (unsigned long long) ntch, tgt_name, bytes_in / 1e9, bytes_out / 1e9);
+    // validation pass
+    int n_conv = 0, n_skip = 0;
+    uint64_t bytes_in = 0, bytes_out = 0;
+    for (size_t i = 0; i < ntch; ++i) if (conv[i]) {
+        ++n_conv; bytes_in += nbytes(params(ts[i]), ts[i].type);
+        if (!validate(fi, ts[i])) { good[i] = 0; ++n_skip; continue; }
+        bytes_out += nbytes(params(ts[i]), (uint32_t) tgt);
+        // note: skipped tensors keep their original size in bytes_out accounting below
+    }
+    for (size_t i = 0; i < ntch; ++i) if (conv[i] && !good[i]) bytes_out += nbytes(params(ts[i]), ts[i].type);
+    printf("candidates %d, validated %d, skipped %d: %.2f GB -> %.2f GB\n", n_conv, n_conv - n_skip, n_skip, bytes_in / 1e9, bytes_out / 1e9);
     if (!n_conv) { fprintf(stderr, "nothing to convert\n"); return 1; }
 
     std::FILE * fo = std::fopen(out_path, "wb");
@@ -104,7 +151,7 @@ int main(int argc, char ** argv) {
         std::fwrite(mb.data(), 1, mb.size(), fo);
     }
 
-    // descriptors with new types/offsets
+    // descriptors + layout with final types/sizes
     uint64_t desc_size = 0;
     for (size_t i = 0; i < ntch; ++i) desc_size += desc_len(ts[i]);
     const uint64_t ALIGN = 32;
@@ -113,38 +160,27 @@ int main(int argc, char ** argv) {
     std::vector<Out> outs(ntch);
     uint64_t cur = data_start;
     for (size_t i = 0; i < ntch; ++i) {
-        Tensor t = ts[i];
-        uint32_t ty = conv[i] ? (uint32_t) tgt : t.type;
-        t.type = ty;
-        uint64_t bytes = nbytes(t, ty);
+        uint32_t ty = (conv[i] && good[i]) ? (uint32_t) tgt : ts[i].type;
+        uint64_t bytes = nbytes(params(ts[i]), ty);
         cur = (cur + ALIGN - 1) / ALIGN * ALIGN;
-        outs[i] = { t, cur, bytes };
+        outs[i] = { ty, cur, bytes };
         cur += bytes;
-        uint64_t nn = t.name.size();
-        B.p(&nn, 8); B.p(t.name.data(), nn);
-        uint32_t nd = t.dims.size(); B.p(&nd, 4);
-        for (auto d : t.dims) B.p(&d, 8);
+        uint64_t nn = ts[i].name.size();
+        B.p(&nn, 8); B.p(ts[i].name.data(), nn);
+        uint32_t nd = ts[i].dims.size(); B.p(&nd, 4);
+        for (auto d : ts[i].dims) B.p(&d, 8);
         B.p(&ty, 4); uint64_t off = cur - bytes; B.p(&off, 8);
     }
-    if (B.v.size() != desc_size) { fprintf(stderr, "descriptor size mismatch %zu vs %llu\n", B.v.size(), (unsigned long long) desc_size); return 1; }
+    if (B.v.size() != desc_size) { fprintf(stderr, "descriptor size mismatch\n"); return 1; }
     std::fwrite(B.v.data(), 1, B.v.size(), fo);
     uint64_t pos = (uint64_t) hdr_end + B.v.size();
     if (pos < data_start) { std::vector<char> z(data_start - pos, 0); std::fwrite(z.data(), 1, z.size(), fo); }
 
     // data section
-    const size_t CHUNK_EL = 4u << 20;   // floats per chunk (~16 MB)
     std::vector<float> xf; std::vector<uint8_t> yb;
     for (size_t i = 0; i < ntch; ++i) {
         const Out & o = outs[i];
-        printf("[%zu/%llu] %s src=%s tgt=%s conv=%d off=%llu bytes=%llu\n", i, (unsigned long long) ntch, ts[i].name.c_str(),
-               ggml_type_name((ggml_type) ts[i].type), ggml_type_name((ggml_type) o.t.type), conv[i], (unsigned long long) ts[i].offset, (unsigned long long) o.bytes);
-        std::fseek(fi, ts[i].offset, SEEK_SET);
-        if (!conv[i]) {
-            std::vector<char> tmp(std::min<uint64_t>(o.bytes, 1u << 24));
-            uint64_t left = o.bytes;
-            while (left) { uint64_t c = std::min<uint64_t>(left, tmp.size()); rd(fi, tmp.data(), c); std::fwrite(tmp.data(), 1, c, fo); left -= c; }
-            continue;
-        }
+        if (!(conv[i] && good[i])) { copy_verbatim(fi, fo, ts[i].offset, o.bytes); continue; }
         int64_t K = ts[i].dims[0];
         uint64_t rows = params(ts[i]) / K;
         const struct ggml_type_traits * ST = ggml_get_type_traits((ggml_type) ts[i].type);
@@ -152,22 +188,17 @@ int main(int argc, char ** argv) {
         uint64_t rpc = std::max<uint64_t>(1, CHUNK_EL / K);
         xf.resize(rpc * K); yb.resize(rpc * row_dst);
         std::vector<uint8_t> sb(rpc * row_src);
+        std::fseek(fi, ts[i].offset, SEEK_SET);
         uint64_t done = 0;
         while (done < rows) {
             uint64_t cr = std::min<uint64_t>(rpc, rows - done);
             rd(fi, sb.data(), cr * row_src);
             for (uint64_t r = 0; r < cr; ++r) ST->to_float(sb.data() + r * row_src, xf.data() + r * K, K);
-            for (uint64_t r = 0; r < cr * K; ++r)
-                if (!std::isfinite(xf[r])) {
-                    fprintf(stderr, "NON-FINITE after dequant: %s row %llu elem %llu val %g (src %s)\n",
-                            ts[i].name.c_str(), (unsigned long long)(r / K), (unsigned long long)(r % K), xf[r], ggml_type_name((ggml_type) ts[i].type));
-                    return 2;
-                }
             for (uint64_t r = 0; r < cr; ++r) TT->from_float_ref(xf.data() + r * K, yb.data() + r * row_dst, K);
             std::fwrite(yb.data(), 1, cr * row_dst, fo);
             done += cr;
         }
-        printf("  %s -> %s (%.2fG params)\n", ts[i].name.c_str(), tgt_name, params(ts[i]) / 1e9);
+        printf("  converted %s %s -> %s (%.2fG params)\n", ts[i].name.c_str(), ggml_type_name((ggml_type) ts[i].type), tgt_name, params(ts[i]) / 1e9);
     }
     std::fclose(fi); std::fclose(fo);
     printf("wrote %s\n", out_path);
