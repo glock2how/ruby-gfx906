@@ -123,7 +123,7 @@ int main(int argc, char ** argv) {
         B.p(&nn, 8); B.p(t.name.data(), nn);
         uint32_t nd = t.dims.size(); B.p(&nd, 4);
         for (auto d : t.dims) B.p(&d, 8);
-        B.p(&ty, 4); B.p(&cur - bytes, 8);
+        B.p(&ty, 4); uint64_t off = cur - bytes; B.p(&off, 8);
     }
     if (B.v.size() != desc_size) { fprintf(stderr, "descriptor size mismatch %zu vs %llu\n", B.v.size(), (unsigned long long) desc_size); return 1; }
     std::fwrite(B.v.data(), 1, B.v.size(), fo);
@@ -135,6 +135,7 @@ int main(int argc, char ** argv) {
     std::vector<float> xf; std::vector<uint8_t> yb;
     for (size_t i = 0; i < ntch; ++i) {
         const Out & o = outs[i];
+        printf("[%zu/%llu] %s ty=%u conv=%d off=%llu bytes=%llu\n", i, (unsigned long long) ntch, ts[i].name.c_str(), o.t.type, conv[i], (unsigned long long) ts[i].offset, (unsigned long long) o.bytes);
         std::fseek(fi, ts[i].offset, SEEK_SET);
         if (!conv[i]) {
             std::vector<char> tmp(std::min<uint64_t>(o.bytes, 1u << 24));
