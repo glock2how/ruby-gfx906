@@ -503,6 +503,22 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
             fprintf(stderr, "q4-prefill alt_gemm: convert/dequant %.1f ms, gemm %.1f ms\n", alt_gemm_->dq_ms, alt_gemm_->mm_ms);
             alt_gemm_->dq_ms = alt_gemm_->mm_ms = 0;
         }
+        if (parts_) {   // G9_PARTS=1: dump the accumulated part times per column bucket, then clear for the next request
+            static const char * pnm[] = {"mixers", "gdn", "attention", "ffn", "exchange", "other"};
+            for (auto & b : parts_->by) {
+                const PartProf::Sum & s = b.second;
+                if (!s.passes) continue;
+                const double nil = s.cnt[PNIL] ? s.us[PNIL] / s.cnt[PNIL] : 0;
+                std::string l;
+                for (int k = 0; k < PNIL; ++k) {
+                    char c[96];
+                    snprintf(c, sizeof c, "%s %.1f(%.0f) ", pnm[k], (s.us[k] - nil * s.cnt[k]) / 1e3 / s.passes, (double) s.cnt[k] / s.passes);
+                    l += c;
+                }
+                fprintf(stderr, "parts-dump: nt %d, %ld passes: %sms a pass\n", b.first, s.passes, l.c_str());
+            }
+            parts_->by.clear();
+        }
     }
     return logits_.as<float>();
 }
