@@ -266,6 +266,10 @@ static size_t chat_resume_mb = 0;
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
 static int chat_resume_min = 512;
 
+// live prefill progress for panels (defined with the Metrics below; declared here for the engines)
+static void pf_begin(int slot, int total, double rate_hint);
+static void pf_end();
+
 class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
