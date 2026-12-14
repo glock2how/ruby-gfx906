@@ -488,6 +488,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
         if (n - s - P < 2048) dfl_feed(0, P, n_past_);   // a chunk whose rows all leave the drafter's window: skipped
         n_past_ += P;
+        if (pf_hook) pf_hook(n_past_);
         kvh_flush();
     }
     last_n_ = 0;

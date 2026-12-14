@@ -268,6 +268,7 @@ static int chat_resume_min = 512;
 
 // live prefill progress for panels (defined with the Metrics below; declared here for the engines)
 static void pf_begin(int slot, int total, double rate_hint);
+static void pf_mark(int n_past);
 static void pf_end();
 
 class Engine : public GenEngine {
@@ -308,6 +309,7 @@ public:
             m_->yield_fn = [this](bool in_chunk) { breathe(in_chunk); };
             m_->yield_want = [this] { return !decoding().empty(); };
         }
+        m_->pf_hook = [](int np) { pf_mark(np); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -1268,6 +1270,7 @@ private:
             rd_.reset(); return;
         }
         rd_->set_cus(rd_cus_);
+        rd_->pf_hook = [](int np) { pf_mark(np); };
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
         rd_->yield_want = [this] {   // between two layers
@@ -2078,21 +2081,28 @@ struct Metrics {
     double t_prompt = 0, t_gen = 0;
     std::atomic<int> inflight{0};
     // Live prefill progress for panels (ruby_prefill_* gauges): the engine calls pf_begin/pf_end around a prompt's
-    // read; the gauge answers with the share read so far (time-based estimate from the last measured rate), the
-    // running rate and the tokens left. Published on /metrics.
+    // read and pf_mark at every chunk boundary (Qwen35::pf_hook), so the rate and progress are the real ones.
     std::mutex pf_mu;
-    int pf_total = 0, pf_slot = -1;
+    int pf_total = 0, pf_slot = -1, pf_base = 0, pf_done = 0;
     double pf_rate = 0.0, pf_t0 = 0.0;   // pf_t0: steady_clock seconds at pf_begin (elapsed = now - pf_t0)
-    bool pf_active = false;
+    bool pf_active = false, pf_base_set = false;
 };
 static Metrics g_met;
 // engine side: call from the engine thread only
 static void pf_begin(int slot, int total, double rate_hint) {
     std::lock_guard<std::mutex> lk(g_met.pf_mu);
-    g_met.pf_total = std::max(1, total); g_met.pf_slot = slot;
-    g_met.pf_rate = rate_hint > 0 ? rate_hint : 1200.0;   // sane default until the first measured rate
+    g_met.pf_total = std::max(1, total); g_met.pf_slot = slot; g_met.pf_done = 0;
+    g_met.pf_rate = rate_hint > 0 ? rate_hint : 1200.0;   // until the first chunk boundary measures the real one
     g_met.pf_t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    g_met.pf_active = true;
+    g_met.pf_base_set = false; g_met.pf_active = true;
+}
+static void pf_mark(int n_past) {   // chunk boundary: done = tokens fed since the first boundary
+    std::lock_guard<std::mutex> lk(g_met.pf_mu);
+    if (!g_met.pf_active) return;
+    if (!g_met.pf_base_set) { g_met.pf_base = n_past; g_met.pf_base_set = true; return; }
+    g_met.pf_done = n_past - g_met.pf_base;
+    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - g_met.pf_t0;
+    if (el > 0 && g_met.pf_done > 0) g_met.pf_rate = (double) g_met.pf_done / el;
 }
 static void pf_end() {
     std::lock_guard<std::mutex> lk(g_met.pf_mu);
@@ -2102,9 +2112,8 @@ static void pf_end() {
 static void pf_snapshot(double & prog, int & done, int & total, double & rate, int & slot) {
     std::lock_guard<std::mutex> lk(g_met.pf_mu);
     if (!g_met.pf_active || g_met.pf_total <= 0) { prog = 0; done = 0; total = 0; rate = 0; slot = -1; return; }
-    done = 0; total = g_met.pf_total; slot = g_met.pf_slot; rate = g_met.pf_rate;
-    double el = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - g_met.pf_t0;
-    prog = std::min(0.99, el * g_met.pf_rate / g_met.pf_total);
+    done = g_met.pf_done; total = g_met.pf_total; slot = g_met.pf_slot; rate = g_met.pf_rate;
+    prog = std::min(1.0, (double) g_met.pf_done / g_met.pf_total);
 }
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
