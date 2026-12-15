@@ -308,8 +308,10 @@ public:
         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
         if (sched_ && n_slots > 1) {
             m_->yield_fn = [this](bool in_chunk) { breathe(in_chunk); };
-        m_->yield_want = [this] { gone_check(cur_rs_); return !decoding().empty(); };
         }
+        // gone-check must be wired even for a single slot: the engine skips the
+        // inter-layer hook when yield_want is null (SLOTS=1 let zombie reads run).
+        m_->yield_want = [this] { gone_check(cur_rs_); return !decoding().empty(); };
         m_->pf_hook = [](int np) { pf_mark(np); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
