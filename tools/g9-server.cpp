@@ -312,7 +312,9 @@ public:
         // gone-check must be wired even for a single slot: the engine skips the
         // inter-layer hook when yield_want is null (SLOTS=1 let zombie reads run).
         m_->yield_want = [this] { gone_check(cur_rs_); return !decoding().empty(); };
-        m_->pf_hook = [](int np) { pf_mark(np); };
+        // pf_hook fires at every chunk boundary even with SLOTS=1 (yield_fn gates multi-slot only),
+        // so the gone-check belongs here: mid-read cancel works in every configuration.
+        m_->pf_hook = [this](int np) { pf_mark(np); gone_check(cur_rs_); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
