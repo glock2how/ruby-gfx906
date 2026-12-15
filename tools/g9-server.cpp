@@ -2872,7 +2872,7 @@ int main(int argc, char ** argv) {
         res.set_chunked_content_provider("text/event-stream", [&eng, p, id, created, alias, usage, timings, want_lp, lp_json](size_t, httplib::DataSink & sink) {
             // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
-            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping), ":\n\n", p.g.gone);
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping), ":\n\n", p.g.gone, [&sink]() { return sink.is_writable(); });
             auto send = [&](const json & j) { return ka.write("data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             auto chunk = [&](const json & delta, const json & fin) {
                 return json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias},

@@ -33,19 +33,27 @@ struct KeepAlive {
     std::thread th;
     std::string ping;
     std::shared_ptr<std::atomic<bool>> dead;   // set when a write fails: the engine checks it at chunk/step boundaries
+    std::function<bool()> probe;           // peer-liveness probe (recv-peek based); polled every second, independent of ping cadence
 
     KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every, std::string ping_text = ":\n\n",
-              std::shared_ptr<std::atomic<bool>> dead_flag = nullptr)
-        : out(std::move(w)), ping(std::move(ping_text)), dead(std::move(dead_flag)) {
+              std::shared_ptr<std::atomic<bool>> dead_flag = nullptr, std::function<bool()> probe_fn = nullptr)
+        : out(std::move(w)), ping(std::move(ping_text)), dead(std::move(dead_flag)), probe(std::move(probe_fn)) {
         if (every.count() <= 0) return;
         th = std::thread([this, every] {
             std::unique_lock<std::mutex> lk(mu);
             while (!done && ok) {
-                if (cv.wait_until(lk, last + every, [this] { return done; })) break;
-                if (std::chrono::steady_clock::now() < last + every) continue;   // something was written meanwhile
+                cv.wait_for(lk, std::chrono::seconds(1));
+                if (done) break;
+                if (probe && !probe()) {          // peer closed/reset: cancel now, not at the next ping
+                    if (dead) dead->store(true);
+                    ok = false;
+                    break;
+                }
+                auto now = std::chrono::steady_clock::now();
+                if (now < last + every) continue;   // ping not due yet; writes reset last
                 ok = out(ping.data(), ping.size());
                 if (!ok && dead) dead->store(true);
-                last = std::chrono::steady_clock::now();
+                last = now;
             }
         });
     }
