@@ -248,153 +248,6 @@ __global__ void __launch_bounds__(512) k_mv_f16(const uint8_t * __restrict__ Wm,
     }
 }
 
-// ---- exact bf16 matvec (opt-in, G9_BF16_EXACT=1): weights stay BF16; every weight/activation pair is
-// rescaled by powers of two into the fp16 window and reconstructed through fp16 dots with f32 accumulation
-// (hi captures the leading bits, lo the rounding residual / exponent split). Technique adapted from the
-// gfx906 Strata fork (engine/include/strata/kernels/gfx906_dlops.hpp).
-struct G9DualHalf2 { __half2 hi; __half2 lo; int shift_hi; int shift_lo; bool has_lo; };
-
-__device__ __forceinline__ void g9_unpack_bf16x2(const uint32_t p, float &f0, float &f1) {
-    f0 = __uint_as_float(p << 16);
-    f1 = __uint_as_float(p & 0xFFFF0000u);
-}
-
-__device__ __forceinline__ int g9_unbiased_exp_f32(float val, bool &zero) {
-    const uint32_t bits = __float_as_uint(val) & 0x7FFFFFFFu;
-    if (bits == 0u) { zero = true; return 0; }
-    if (bits >= 0x7F800000u) { zero = true; return 128; }
-    zero = false;
-    const int biased_exp = static_cast<int>(bits >> 23);
-    if (biased_exp == 0) { const int lz = __clz(bits) - 8; return -126 - lz; }
-    return biased_exp - 127;
-}
-
-__device__ __forceinline__ float g9_scale_pow2(float val, int shift_exp) {
-    if (val == 0.0f || shift_exp == 0) return val;
-    const uint32_t bits = __float_as_uint(val);
-    const uint32_t sign = bits & 0x80000000u;
-    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
-    if (abs_bits >= 0x7F800000u) return val;
-    int biased_exp = static_cast<int>(abs_bits >> 23);
-    uint32_t mantissa = abs_bits & 0x007FFFFFu;
-    if (biased_exp == 0) {
-        const int lz = __clz(mantissa) - 8;
-        mantissa = (mantissa << lz) & 0x007FFFFFu;
-        biased_exp = 1 - lz;
-    }
-    const int nb = biased_exp + shift_exp;
-    if (nb >= 255 || nb <= 0) return scalbnf(val, shift_exp);
-    return __uint_as_float(sign | (static_cast<uint32_t>(nb) << 23) | mantissa);
-}
-
-__device__ __forceinline__ G9DualHalf2 g9_bf16x2_to_dual(uint32_t pair) {
-    float f0, f1; g9_unpack_bf16x2(pair, f0, f1);
-    bool z0 = false, z1 = false;
-    const int e0 = g9_unbiased_exp_f32(f0, z0), e1 = g9_unbiased_exp_f32(f1, z1);
-    G9DualHalf2 r; r.has_lo = false; r.shift_lo = 0; r.lo = __floats2half2_rn(0.0f, 0.0f);
-    if (z0 && z1) { r.shift_hi = 0; r.hi = __floats2half2_rn(f0, f1); return r; }
-    if (z0) { r.shift_hi = 13 - e1; r.hi = __floats2half2_rn(0.0f, g9_scale_pow2(f1, r.shift_hi)); return r; }
-    if (z1) { r.shift_hi = 13 - e0; r.hi = __floats2half2_rn(g9_scale_pow2(f0, r.shift_hi), 0.0f); return r; }
-    const int emax = e0 > e1 ? e0 : e1, emin = e0 < e1 ? e0 : e1;
-    r.shift_hi = 13 - emax;
-    if (emax - emin <= 28) {   // bf16's 7-bit mantissa fits f16 exactly inside the 28-exponent span
-        r.hi = __floats2half2_rn(g9_scale_pow2(f0, r.shift_hi), g9_scale_pow2(f1, r.shift_hi));
-    } else {
-        r.has_lo = true; r.shift_lo = 13 - emin;
-        if (e0 > e1) { r.hi = __floats2half2_rn(g9_scale_pow2(f0, r.shift_hi), 0.0f); r.lo = __floats2half2_rn(0.0f, g9_scale_pow2(f1, r.shift_lo)); }
-        else { r.hi = __floats2half2_rn(0.0f, g9_scale_pow2(f1, r.shift_hi)); r.lo = __floats2half2_rn(g9_scale_pow2(f0, r.shift_lo), 0.0f); }
-    }
-    return r;
-}
-
-__device__ __forceinline__ G9DualHalf2 g9_f32x2_to_dual(float f0, float f1) {
-    bool z0 = false, z1 = false;
-    const int e0 = g9_unbiased_exp_f32(f0, z0), e1 = g9_unbiased_exp_f32(f1, z1);
-    G9DualHalf2 r; r.has_lo = false; r.shift_lo = 0; r.lo = __floats2half2_rn(0.0f, 0.0f);
-    if (z0 && z1) { r.shift_hi = 0; r.hi = __floats2half2_rn(f0, f1); return r; }
-    if (z0) { r.shift_hi = 13 - e1; r.hi = __floats2half2_rn(0.0f, g9_scale_pow2(f1, r.shift_hi)); return r; }
-    if (z1) { r.shift_hi = 13 - e0; r.hi = __floats2half2_rn(g9_scale_pow2(f0, r.shift_hi), 0.0f); return r; }
-    const int emax = e0 > e1 ? e0 : e1, emin = e0 < e1 ? e0 : e1;
-    r.shift_hi = 13 - emax;
-    if (emax - emin <= 14) {   // f32 activations: hi + f16-rounding residual scaled by 2^11
-        const float s0 = g9_scale_pow2(f0, r.shift_hi), s1 = g9_scale_pow2(f1, r.shift_hi);
-        r.hi = __floats2half2_rn(s0, s1);
-        const float2 hf = __half22float2(r.hi);
-        const float r0 = s0 - hf.x, r1 = s1 - hf.y;
-        if (r0 != 0.0f || r1 != 0.0f) {
-            r.has_lo = true; r.shift_lo = r.shift_hi + 11;
-            r.lo = __floats2half2_rn(g9_scale_pow2(r0, 11), g9_scale_pow2(r1, 11));
-        }
-    } else {
-        r.has_lo = true; r.shift_lo = 13 - emin;
-        if (e0 > e1) { r.hi = __floats2half2_rn(g9_scale_pow2(f0, r.shift_hi), 0.0f); r.lo = __floats2half2_rn(0.0f, g9_scale_pow2(f1, r.shift_lo)); }
-        else { r.hi = __floats2half2_rn(0.0f, g9_scale_pow2(f1, r.shift_hi)); r.lo = __floats2half2_rn(g9_scale_pow2(f0, r.shift_lo), 0.0f); }
-    }
-    return r;
-}
-
-__device__ __forceinline__ float g9_fdot2_u(__half2 a, __half2 b, float c) {
-    return dot2_f32_f16u(*(const uint32_t *) &a, *(const uint32_t *) &b, c);
-}
-
-__device__ __forceinline__ float g9_dot2_bf16_f32_exact(uint32_t w, float x0, float x1, float acc) {
-    const G9DualHalf2 dw = g9_bf16x2_to_dual(w);
-    const G9DualHalf2 dx = g9_f32x2_to_dual(x0, x1);
-    acc += g9_scale_pow2(g9_fdot2_u(dw.hi, dx.hi, 0.0f), -(dw.shift_hi + dx.shift_hi));
-    if (dw.has_lo || dx.has_lo) {
-        if (dx.has_lo) acc += g9_scale_pow2(g9_fdot2_u(dw.hi, dx.lo, 0.0f), -(dw.shift_hi + dx.shift_lo));
-        if (dw.has_lo) acc += g9_scale_pow2(g9_fdot2_u(dw.lo, dx.hi, 0.0f), -(dw.shift_lo + dx.shift_hi));
-        if (dw.has_lo && dx.has_lo) acc += g9_scale_pow2(g9_fdot2_u(dw.lo, dx.lo, 0.0f), -(dw.shift_lo + dx.shift_lo));
-    }
-    return acc;
-}
-
-template <int NT>
-__global__ void __launch_bounds__(512) k_mv_bf16_exact(const uint8_t * __restrict__ Wm, const float * __restrict__ x, int64_t xstride,
-        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
-    constexpr int W = 32;
-    extern __shared__ float red[];
-    const int S = blockDim.x / 64;
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
-    const int wg = blockIdx.y * S + wave, SG = S * gridDim.y;
-    const uint8_t * base = Wm + (size_t) blockIdx.x * rg_bytes;
-    float acc[NT];
-#pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int j = wg; j < nsb_full; j += SG) {
-        uint32_t wv[W];
-        load_sb<W>(base + (size_t) j * W * 256, lane, wv);
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const float * xt = x + t * xstride + (int64_t) j * 64;
-#pragma unroll
-            for (int i = 0; i < W; ++i) acc[t] = g9_dot2_bf16_f32_exact(wv[i], xt[2 * i], xt[2 * i + 1], acc[t]);
-        }
-    }
-    if (rem && wg == nsb_full % SG) {
-        const int j = nsb_full;
-        uint32_t wv[W];
-        const uint8_t * sb = base + (size_t) j * W * 256;
-#pragma unroll
-        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
-        for (int t = 0; t < NT; ++t) {
-            const float * xt = x + t * xstride + (int64_t) j * 64;
-            for (int i = 0; i < rem; ++i) acc[t] = fmaf(FT<GGML_TYPE_BF16>::get(wv, i), xt[i], acc[t]);
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) red[(t * S + wave) * 64 + lane] = acc[t];
-    __syncthreads();
-    if (wave == 0) {
-        const int row = blockIdx.x * 64 + lane;
-        for (int t = 0; t < NT; ++t) {
-            float s = 0.0f;
-            for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
-            if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
-        }
-    }
-}
-
 // ggml-cuda quantize_q8_1 math: d = amax / 127, q = round(x / d), ds = (d, d * sum q)
 __global__ void k_quantize_q8_1(const float * __restrict__ x, block_q8_1 * __restrict__ y, int64_t K, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -426,7 +279,6 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) 
 
 static bool g_generic = getenv("G9_GENERIC") != nullptr;
 static const bool g_f16_fast = getenv("G9_F16_MMV") != nullptr && atoi(getenv("G9_F16_MMV")) != 0;
-static const bool g_bf16_exact = getenv("G9_BF16_EXACT") != nullptr && atoi(getenv("G9_BF16_EXACT")) != 0;
 void mv_force_generic(bool on) { g_generic = on; }
 
 // ---- tune table (tune_get / tune_set / tune_load in mv.h): -1 = unset (the built-in rule)
@@ -641,14 +493,6 @@ static void launch_f(const DevMat & Wd, int64_t m, const float * x, int64_t xs, 
 }
 
 template <int NT>
-static void launch_bf16_exact(const DevMat & Wd, int64_t m, const float * x, int64_t xs, float * out, int64_t os, hipStream_t s) {
-    const V4Layout & L = Wd.L;
-    const int S = waves_for(L);
-    k_mv_bf16_exact<NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), x, xs, out, os,
-        (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, 0);
-}
-
-template <int NT>
 static void launch_f16(const DevMat & Wd, int64_t m, const float * x, int64_t xs, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = Wd.L;
     const int S = waves_for(L);
@@ -757,7 +601,7 @@ static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs,
     switch (W.L.type) {
         case GGML_TYPE_F32:  launch_f<GGML_TYPE_F32, NT>(W, m, x, xs, out, os, s); break;
         case GGML_TYPE_F16:  if (g_f16_fast) launch_f16<NT>(W, m, x, xs, out, os, s); else launch_f<GGML_TYPE_F16, NT>(W, m, x, xs, out, os, s); break;
-        case GGML_TYPE_BF16: if (g_bf16_exact) launch_bf16_exact<NT>(W, m, x, xs, out, os, s); else launch_f<GGML_TYPE_BF16, NT>(W, m, x, xs, out, os, s); break;
+        case GGML_TYPE_BF16: launch_f<GGML_TYPE_BF16, NT>(W, m, x, xs, out, os, s); break;
         default: throw std::runtime_error(std::string("mv_f32: not a float type: ") + ggml_type_name(W.L.type));
     }
 }
