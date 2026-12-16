@@ -5,6 +5,7 @@
 // expert and runs each expert's matrices once for all its tokens. The stream and block states are pool rows.
 #include "inkling.h"
 #include "device.h"
+#include "upload.h"
 #include "mv.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
@@ -1592,7 +1593,8 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     if (chain_) {
         const size_t eb = ggml_row_size(emb_->type, emb_->ne[0]) * emb_->ne[1];
         emb_dev_.alloc(eb);
-        G9_CK(hipMemcpy(emb_dev_.p, f.data(*emb_), eb, hipMemcpyHostToDevice));
+        // Avoid registering the entire file-backed embedding with KFD at startup.
+        upload_pageable(emb_dev_.p, f.data(*emb_), eb, st_);
         step_.alloc();
         amp_.alloc((size_t) nb(c.n_vocab) * 8 + 64);
         G9_CK(hipMemset(amp_.p, 0, amp_.n));
