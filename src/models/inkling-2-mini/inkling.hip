@@ -2213,7 +2213,11 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
         dg_.launch(DGraphs::key(1, gi + 16 * slot_), st_, [&] { run(stg_.as<float>(), 1, false); });
         dpos_ = nullptr;
     } else {
-        G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
+        // An unaligned 1024 x 2304 prefill can register 2305 host pages, independently
+        // of the embedding table. Keep the small decode path as a single async copy.
+        const size_t bytes = (size_t) nt * E * 4;
+        if (bytes > 64 * 1024) upload_pageable(inp_.p, hrow_.data(), bytes, st_);
+        else G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), bytes, hipMemcpyHostToDevice, st_));
         run(inp_.as<float>(), nt, all);
     }
     n_past_ += nt;
