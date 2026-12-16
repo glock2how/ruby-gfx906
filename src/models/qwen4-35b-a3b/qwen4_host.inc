@@ -491,6 +491,10 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         if (chunk_done) chunk_done();
         kvh_flush();
     }
+    if (parts_) {
+        static const bool plive = getenv("G9_PARTS_LIVE") && atoi(getenv("G9_PARTS_LIVE")) != 0;
+        if (plive) { parts_->flush_pending(); parts_->report(); fprintf(stderr, "qwen4 ple gather live: %ld calls %ld tokens %.3f ms (%.4f ms a token; max %.3f ms)\n", (long) q4_ht.calls, (long) q4_ht.toks, q4_ht.ms, q4_ht.toks ? q4_ht.ms / q4_ht.toks : 0.0, q4_ht.mx); }
+    }
     last_n_ = 0;
     return logits_.as<float>();
 }

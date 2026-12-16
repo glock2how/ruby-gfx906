@@ -2895,11 +2895,13 @@ int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float
 // columns, the cost of an event itself taken off (PNIL: two in a row)
 enum { PMIX, PGDN, PATT, PFFN, PJOIN, POTHER, PNIL, PN };
 struct PartProf {
-    std::vector<hipEvent_t> ev; std::vector<int> kind; size_t n = 0; int rank, nt = 0;
+    std::vector<hipEvent_t> ev; std::vector<int> kind; size_t n = 0; int rank, nt = 0; hipStream_t st = nullptr;
     struct Sum { double us[PN] = {}; long cnt[PN] = {}, passes = 0; };
     std::map<int, Sum> by;
-    explicit PartProf(int r) : rank(r) {}
-    ~PartProf() {
+    struct Pass { std::vector<hipEvent_t> ev; std::vector<int> kind; int nt = 0; };
+    std::vector<Pass> pending;
+    explicit PartProf(int r, hipStream_t s) : rank(r), st(s) {}
+    void report() {
         static const char * nm[] = {"mixers", "gdn", "attention", "ffn", "exchange", "other"};
         for (auto & b : by) {
             const Sum & s = b.second; const double nil = s.cnt[PNIL] ? s.us[PNIL] / s.cnt[PNIL] : 0; double all = 0;
@@ -2908,11 +2910,21 @@ struct PartProf {
             fprintf(stderr, "parts: card %d, %d columns, %ld passes, ms a pass %.3f:%s  [event %.1f us]\n", rank, b.first, s.passes, all, l.c_str(), nil);
         }
     }
+    void flush_pending() {
+        if (pending.empty()) return;
+        G9_CK(hipStreamSynchronize(st));
+        for (auto & p : pending) {
+            auto & s = by[p.nt]; ++s.passes;
+            for (size_t x = 1; x < p.ev.size(); ++x) { float ms = 0; G9_CK(hipEventElapsedTime(&ms, p.ev[x - 1], p.ev[x])); s.us[p.kind[x]] += ms * 1e3; ++s.cnt[p.kind[x]]; }
+        }
+        pending.clear();
+    }
+    ~PartProf() { flush_pending(); report(); }
 };
 void Qwen35::part(int kind, bool end) {
     static const bool on = getenv("G9_PARTS") && atoi(getenv("G9_PARTS")) != 0;
     if (!on) return;
-    if (!parts_) parts_ = std::make_shared<PartProf>(ts_rank_);
+    if (!parts_) parts_ = std::make_shared<PartProf>(ts_rank_, st_);
     PartProf & P = *parts_;
     auto rec = [&](int k) {
         if (P.n == P.ev.size()) { hipEvent_t e; G9_CK(hipEventCreate(&e)); P.ev.push_back(e); P.kind.push_back(0); }
@@ -2922,10 +2934,8 @@ void Qwen35::part(int kind, bool end) {
     if (!P.n) return;
     rec(kind);
     if (!end) return;
-    G9_CK(hipStreamSynchronize(st_));
-    auto & s = P.by[P.nt]; ++s.passes;
-    for (size_t i = 1; i < P.n; ++i) { float ms = 0; G9_CK(hipEventElapsedTime(&ms, P.ev[i - 1], P.ev[i])); s.us[P.kind[i]] += ms * 1e3; ++s.cnt[P.kind[i]]; }
-    P.n = 0;
+    P.pending.push_back(PartProf::Pass{P.ev, P.kind, P.nt});
+    P.ev.clear(); P.kind.clear(); P.n = 0;
 }
 
 // the heads' outputs are cut by heads, kd / 2 (GDN: in each of the kd-wide chunks) or half the attention heads at a time;
