@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
+#include "upload.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
 #include <cstring>
@@ -4010,14 +4011,24 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
 
 void Qwen35::mtp_upload(const float * rows, int n) {
     const size_t bytes = (size_t) n * c_.n_embd * 4;
-    // one card or a decode step: one copy as before (pinned pairs: a split prefill chunk, so the host does not wait on it)
-    if (n <= NMAX || !split_) { G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_)); return; }
-    if (!mpin_[0])
-        for (int i = 0; i < 2; ++i) {
-            G9_CK(hipHostMalloc((void **) &mpin_[i], (size_t) std::max(NMAX, pm_) * c_.n_embd * 4, hipHostMallocDefault));
-            G9_CK(hipEventCreateWithFlags(&mpev_[i], hipEventDisableTiming));
-            G9_CK(hipEventRecord(mpev_[i], st_));
+    // Large Qwen4 prefill uploads from a pageable vector can leave USERPTR ranges
+    // that stall unrelated decode work during compaction. Reuse the split prefill ring.
+    if (n <= NMAX || (!split_ && !c_.qwen4)) {
+        G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_));
+        return;
+    }
+    if (!mpin_[0] && mpi_ >= 0) {
+        if (pin_upload_pair(mpin_, (size_t) std::max(NMAX, pm_) * c_.n_embd * 4)) {
+            for (auto & ev : mpev_) {
+                G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+                G9_CK(hipEventRecord(ev, st_));
+            }
+        } else {
+            fprintf(stderr, "MTP upload: pinned staging unavailable, using small pageable copies\n");
+            mpi_ = -1;  // avoid retrying on every chunk
         }
+    }
+    if (mpi_ < 0) return upload_pageable(mtpe_.p, rows, bytes, st_);
     mpi_ ^= 1;
     G9_CK(hipEventSynchronize(mpev_[mpi_]));   // its upload two prefill chunks ago
     memcpy(mpin_[mpi_], rows, bytes);
