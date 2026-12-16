@@ -14,13 +14,14 @@ static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 static uint16_t f32_to_f16_rne(float v) {
     uint32_t u; std::memcpy(&u, &v, 4);
     const uint32_t sign = (u >> 16) & 0x8000u;
-    const int exp = (int) ((u >> 23) & 0xFFu) - 127 + 15;
+    int exp = (int) ((u >> 23) & 0xFFu) - 127 + 15;
     uint32_t man = u & 0x7FFFFFu;
     if (((u >> 23) & 0xFFu) == 0) return (uint16_t) sign;                       // zero
     if (exp >= 0x1F) return (uint16_t) (sign | 0x7C00u);                        // overflow -> inf
     if (exp <= 0) {                                                             // f16 subnormal
-        man |= 0x800000u;
-        const int shift = 1 - exp;
+        man |= 0x800000u;                       // F = 1.man as an integer, value = F * 2^(e-23), e = exp - 15
+        const int shift = 14 - exp;             // m in units of 2^-24: m = F * 2^(e+1) = F >> (14 - exp)
+        if (shift >= 32) return (uint16_t) sign; // ...below half the least subnormal, rounds to zero
         uint32_t m = man >> shift;
         const uint32_t rest = man & ((1u << shift) - 1u), half = 1u << (shift - 1);
         if (rest > half || (rest == half && (m & 1))) ++m;
@@ -29,7 +30,9 @@ static uint16_t f32_to_f16_rne(float v) {
     uint32_t m = man >> 13;
     const uint32_t rest = man & 0x1FFFu;
     if (rest > 0x1000u || (rest == 0x1000u && (m & 1))) ++m;
-    return (uint16_t) (sign | ((uint32_t) exp << 10) | (m & 0x3FFu));
+    if (m == 0x400u) { ++exp; m = 0; }                       // mantissa rounded up across a binade
+    if (exp >= 0x1Fu) return (uint16_t) (sign | 0x7C00u);    // ...and that crossed the f16 range -> inf
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | m);
 }
 
 V4Layout weight_layout(const TensorInfo & t) {
