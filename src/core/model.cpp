@@ -70,7 +70,20 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         const bool tbl = t.name.find("ssm_alpha") != std::string::npos || t.name.find("ssm_beta") != std::string::npos
                       || t.name.find("embd") != std::string::npos || t.name.find("embed") != std::string::npos
                       || t.name.find("output") != std::string::npos || t.name.find("ple.") != std::string::npos;
-        if (bf16_as_f16 && it.mat && t.type == GGML_TYPE_BF16 && !tbl) {
+        // G9_FOLD_SKIP=a,b,c: extra name substrings excluded from folding (empirical bisection aid).
+        static const std::string skip = getenv("G9_FOLD_SKIP") ? getenv("G9_FOLD_SKIP") : "";
+        bool skipped = false;
+        if (!skip.empty()) {
+            size_t pos = 0;
+            while (pos <= skip.size()) {
+                size_t comma = skip.find(',', pos);
+                std::string part = skip.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                if (!part.empty() && t.name.find(part) != std::string::npos) { skipped = true; break; }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        if (bf16_as_f16 && it.mat && t.type == GGML_TYPE_BF16 && !tbl && !skipped) {
             // gfx906 has no bf16 ALU: present bf16 weight matrices as f16 (2 bytes stay 2 bytes); the packing
             // loop below folds the bits bf16->f16 RNE, and the packed-F16 matvec (G9_F16_MMV=1) then runs them
             // on native fp16 dot2. GDN alpha/beta keep their fused raw-row treatment.
@@ -148,6 +161,14 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
                 if (!tr->to_float) throw std::runtime_error("weights: cannot convert " + t.name);
                 tr->to_float(src, (float *) h, n);
             }
+        }
+        static const char * dumpmat = getenv("G9_DUMP_MAT");
+        if (dumpmat && *dumpmat && t.name.find(dumpmat) != std::string::npos) {
+            fprintf(stderr, "DUMP %s sh.type=%s orig=%s L.row=%d K=%lld N=%lld bytes=%zu first64: ",
+                    t.name.c_str(), ggml_type_name(t.type), ggml_type_name(it.t->type), (int) it.L.row,
+                    (long long) it.L.K, (long long) it.L.N, (size_t) it.bytes);
+            for (int i = 0; i < 64 && i < (int) it.bytes; ++i) fprintf(stderr, "%02x", h[i]);
+            fprintf(stderr, "\n");
         }
         uint8_t * d = arena_.as<uint8_t>() + it.off;
         G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
