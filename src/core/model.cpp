@@ -65,8 +65,12 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         {
         const TensorInfo & t = it.sh;
         static const bool bf16_as_f16 = getenv("G9_BF16_F16") != nullptr && atoi(getenv("G9_BF16_F16")) != 0;
-        if (bf16_as_f16 && it.mat && t.type == GGML_TYPE_BF16
-                && t.name.find("ssm_alpha") == std::string::npos && t.name.find("ssm_beta") == std::string::npos) {
+        // Embedding/output/PLE tables stay BF16: their consumers read them through dedicated bf16-aware paths
+        // (gather/logit/lookup), not the packed matvec, so folding them corrupts the model outright.
+        const bool tbl = t.name.find("ssm_alpha") != std::string::npos || t.name.find("ssm_beta") != std::string::npos
+                      || t.name.find("embd") != std::string::npos || t.name.find("embed") != std::string::npos
+                      || t.name.find("output") != std::string::npos || t.name.find("ple.") != std::string::npos;
+        if (bf16_as_f16 && it.mat && t.type == GGML_TYPE_BF16 && !tbl) {
             // gfx906 has no bf16 ALU: present bf16 weight matrices as f16 (2 bytes stay 2 bytes); the packing
             // loop below folds the bits bf16->f16 RNE, and the packed-F16 matvec (G9_F16_MMV=1) then runs them
             // on native fp16 dot2. GDN alpha/beta keep their fused raw-row treatment.
