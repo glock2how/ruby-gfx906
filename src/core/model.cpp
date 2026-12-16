@@ -2,11 +2,35 @@
 #include "repack.h"
 #include <chrono>
 #include <cstring>
+#include <cstdint>
 #include <stdexcept>
 
 namespace g9 {
 
 static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
+
+// bf16 -> f16 round-to-nearest-even via f32 (G9_BF16_F16 load-time folding for gfx906, which has fp16 ALUs
+// but no bf16). Same 2 bytes in, same 2 bytes out; max relative rounding error ~2^-11.
+static uint16_t f32_to_f16_rne(float v) {
+    uint32_t u; std::memcpy(&u, &v, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int exp = (int) ((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t man = u & 0x7FFFFFu;
+    if (((u >> 23) & 0xFFu) == 0) return (uint16_t) sign;                       // zero
+    if (exp >= 0x1F) return (uint16_t) (sign | 0x7C00u);                        // overflow -> inf
+    if (exp <= 0) {                                                             // f16 subnormal
+        man |= 0x800000u;
+        const int shift = 1 - exp;
+        uint32_t m = man >> shift;
+        const uint32_t rest = man & ((1u << shift) - 1u), half = 1u << (shift - 1);
+        if (rest > half || (rest == half && (m & 1))) ++m;
+        return (uint16_t) (sign | m);
+    }
+    uint32_t m = man >> 13;
+    const uint32_t rest = man & 0x1FFFu;
+    if (rest > 0x1000u || (rest == 0x1000u && (m & 1))) ++m;
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | (m & 0x3FFu));
+}
 
 V4Layout weight_layout(const TensorInfo & t) {
     V4Layout L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
@@ -37,6 +61,14 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         }
         {
         const TensorInfo & t = it.sh;
+        static const bool bf16_as_f16 = getenv("G9_BF16_F16") != nullptr && atoi(getenv("G9_BF16_F16")) != 0;
+        if (bf16_as_f16 && it.mat && t.type == GGML_TYPE_BF16
+                && t.name.find("ssm_alpha") == std::string::npos && t.name.find("ssm_beta") == std::string::npos) {
+            // gfx906 has no bf16 ALU: present bf16 weight matrices as f16 (2 bytes stay 2 bytes); the packing
+            // loop below folds the bits bf16->f16 RNE, and the packed-F16 matvec (G9_F16_MMV=1) then runs them
+            // on native fp16 dot2. GDN alpha/beta keep their fused raw-row treatment.
+            it.sh.type = GGML_TYPE_F16;
+        }
         if (it.mat) {
             it.L = weight_layout(t);
             if (it.cut.dim == 1 && it.cut.full && t.ne[1] > 64) {   // the layout goes by the row count: the whole matrix's
@@ -88,7 +120,19 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         }
         if (it.mat) {
             if (it.deq) ggml_get_type_traits(t.type)->to_float(src, (float *) h, t.ne[0] * t.ne[1]);
-            else v4_pack(it.L, src, h);
+            else {
+                static const bool bf16_as_f16 = getenv("G9_BF16_F16") != nullptr && atoi(getenv("G9_BF16_F16")) != 0;
+                if (bf16_as_f16 && t.type == GGML_TYPE_F16 && it.t->type == GGML_TYPE_BF16) {
+                    const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+                    std::vector<uint16_t> cvt((size_t) n);
+                    const uint16_t * sp = (const uint16_t *) src;
+                    for (int64_t i = 0; i < n; ++i) {
+                        uint32_t u = ((uint32_t) sp[i]) << 16; float v; std::memcpy(&v, &u, 4);
+                        cvt[(size_t) i] = f32_to_f16_rne(v);
+                    }
+                    v4_pack(it.L, (const uint8_t *) cvt.data(), h);
+                } else v4_pack(it.L, src, h);
+            }
         } else {
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
             if (t.type == GGML_TYPE_F32) memcpy(h, src, n * 4);

@@ -183,6 +183,68 @@ __global__ void __launch_bounds__(512) k_mv_f(const uint8_t * __restrict__ Wm, c
     }
 }
 
+// Native packed-F16 matvec (opt-in, G9_F16_MMV=1): weights arrive as half pairs inside the uint32 superblock
+// words, activations are rounded to half2 on the fly, accumulation stays in f32 via v_dot2_f32_f16 (gfx906 has
+// fp16 ALUs but no bf16). Same split-K/reduction skeleton as k_mv_f; the tail superblock stays scalar.
+__device__ __forceinline__ float dot2_f32_f16u(uint32_t a, uint32_t b, float c) {
+#if defined(__gfx900__) || defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)
+    float r;
+    asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "=v"(r) : "v"(a), "v"(b), "0"(c));
+    return r;
+#else
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#endif
+}
+
+template <int NT>
+__global__ void __launch_bounds__(512) k_mv_f16(const uint8_t * __restrict__ Wm, const float * __restrict__ x, int64_t xstride,
+        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
+    constexpr int W = 32;
+    extern __shared__ float red[];
+    const int S = blockDim.x / 64;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
+    const int wg = blockIdx.y * S + wave, SG = S * gridDim.y;
+    const uint8_t * base = Wm + (size_t) blockIdx.x * rg_bytes;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    for (int j = wg; j < nsb_full; j += SG) {
+        uint32_t wv[W];
+        load_sb<W>(base + (size_t) j * W * 256, lane, wv);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float * xt = x + t * xstride + (int64_t) j * 64;
+#pragma unroll
+            for (int i = 0; i < W; ++i) {
+                const __half2 b = __floats2half2_rn(xt[2 * i], xt[2 * i + 1]);
+                acc[t] = dot2_f32_f16u(wv[i], *(const uint32_t *) &b, acc[t]);
+            }
+        }
+    }
+    if (rem && wg == nsb_full % SG) {
+        const int j = nsb_full;
+        uint32_t wv[W];
+        const uint8_t * sb = base + (size_t) j * W * 256;
+#pragma unroll
+        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+        for (int t = 0; t < NT; ++t) {
+            const float * xt = x + t * xstride + (int64_t) j * 64;
+            for (int i = 0; i < rem; ++i) acc[t] = fmaf(FT<GGML_TYPE_F16>::get(wv, i), xt[i], acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) red[(t * S + wave) * 64 + lane] = acc[t];
+    __syncthreads();
+    if (wave == 0) {
+        const int row = blockIdx.x * 64 + lane;
+        for (int t = 0; t < NT; ++t) {
+            float s = 0.0f;
+            for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
+            if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
+        }
+    }
+}
+
 // ggml-cuda quantize_q8_1 math: d = amax / 127, q = round(x / d), ds = (d, d * sum q)
 __global__ void k_quantize_q8_1(const float * __restrict__ x, block_q8_1 * __restrict__ y, int64_t K, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -213,6 +275,7 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) 
 #include "mv_row.inc"
 
 static bool g_generic = getenv("G9_GENERIC") != nullptr;
+static const bool g_f16_fast = getenv("G9_F16_MMV") != nullptr && atoi(getenv("G9_F16_MMV")) != 0;
 void mv_force_generic(bool on) { g_generic = on; }
 
 // ---- tune table (tune_get / tune_set / tune_load in mv.h): -1 = unset (the built-in rule)
@@ -426,6 +489,14 @@ static void launch_f(const DevMat & Wd, int64_t m, const float * x, int64_t xs, 
         (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, 0);
 }
 
+template <int NT>
+static void launch_f16(const DevMat & Wd, int64_t m, const float * x, int64_t xs, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = Wd.L;
+    const int S = waves_for(L);
+    k_mv_f16<NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), x, xs, out, os,
+        (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, 0);
+}
+
 static ggml_type r4_ptype(const V4Layout & L) {   // the kernel type of a ROW matrix (R4: a ruby pseudo type)
     switch (L.r4) { case 1: return G9_R4X; case 2: return G9_R4S; case 3: return G9_R42; case 4: case 5: return G9_R42H; default: return L.type; }
 }
@@ -526,7 +597,7 @@ template <int NT>
 static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs, float * out, int64_t os, hipStream_t s) {
     switch (W.L.type) {
         case GGML_TYPE_F32:  launch_f<GGML_TYPE_F32, NT>(W, m, x, xs, out, os, s); break;
-        case GGML_TYPE_F16:  launch_f<GGML_TYPE_F16, NT>(W, m, x, xs, out, os, s); break;
+        case GGML_TYPE_F16:  if (g_f16_fast) launch_f16<NT>(W, m, x, xs, out, os, s); else launch_f<GGML_TYPE_F16, NT>(W, m, x, xs, out, os, s); break;
         case GGML_TYPE_BF16: launch_f<GGML_TYPE_BF16, NT>(W, m, x, xs, out, os, s); break;
         default: throw std::runtime_error(std::string("mv_f32: not a float type: ") + ggml_type_name(W.L.type));
     }
