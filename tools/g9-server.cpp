@@ -753,8 +753,11 @@ private:
         const std::vector<int32_t> & T = j.T;
         Qwen35 & m = *m_;
         m.use_slot(s);
-        // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
-        S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
+        // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain),
+        // unless G9_MTP_PEN: then the sampled MTP path keeps the sampler chain, penalties included
+        const bool pen = j.r.sp.penalties();
+        S.mode = pen ? (mtp_d_ > 0 && getenv("G9_MTP_PEN") && !getenv("G9_NO_SMTP") ? 2 : 0)
+                     : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
         S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.bl_ok = mtp_d_ > 0;
