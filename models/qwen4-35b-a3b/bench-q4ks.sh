@@ -28,6 +28,7 @@ P="The history of the Roman Empire"
 
 echo "== $(basename "$M") $(st)"
 rest; s=$(st)
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$LB"
 LL=$($RUN $LB/llama-bench -m "$M" -ngl 99 -fa 1 -ot per_layer_token_embd=CPU -p 512 -n 128 -r 3 2>/dev/null |
   grep -E 'pp512|tg128' | awk -F'|' '{print $(NF-1)}' | tr -s ' ' | tr '\n' ' ')
 if [ -z "$LL" ]; then
