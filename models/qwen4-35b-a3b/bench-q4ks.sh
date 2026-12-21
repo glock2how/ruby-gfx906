@@ -42,7 +42,7 @@ fi
 for r in 1 2 3; do rest; s=$(st)
   echo "ruby prefill 512 r$r: $($RUN $RB/g9-gen "$M" --pp 512 2>&1 | grep -oE 'run 2: [0-9.]+ s \([0-9.]+ tok/s\)') $s"; done
 for d in $DEPTHS; do for r in 1 2 3; do rest; s=$(st)
-  E=""; [ $d = 3 ] && E="G9_SPEC_ADAPT=0 G9_MTP_GAP=4 G9_MTP_VOCAB=65536"
-  echo "ruby decode mtp $d r$r: $($E $RUN $RB/g9-gen "$M" -p "$P" --temp 0 -n 128 --mtp $d 2>&1 |
+  if [ $d = 3 ]; then export G9_SPEC_ADAPT=0 G9_MTP_GAP=4 G9_MTP_VOCAB=65536; else unset G9_SPEC_ADAPT G9_MTP_GAP G9_MTP_VOCAB; fi
+  echo "ruby decode mtp $d r$r: $($RUN $RB/g9-gen "$M" -p "$P" --temp 0 -n 128 --mtp $d 2>&1 |
     grep -oE 'decode [0-9]+ tokens.*' | tail -1) $s"; done; done
 echo "== done"
