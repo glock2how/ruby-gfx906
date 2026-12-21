@@ -27,6 +27,7 @@ st() { echo "[cap $(($(cat $H/power1_cap) / 1000000)) W, junction $(($(tl juncti
 P="The history of the Roman Empire"
 
 echo "== $(basename "$M") $(st)"
+if [ "${SKIP_LLAMA:-0}" != 1 ]; then
 rest; s=$(st)
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$LB"
 LL=$($LB/llama-bench -m "$M" -ngl 99 -fa 1 -ot per_layer_token_embd=CPU -p 512 -n 128 -r 3 2>/dev/null |
@@ -36,6 +37,7 @@ if [ -z "$LL" ]; then
   echo "llama.cpp pp512 tg128: NOT LOADED (arch qwen4exp / PLE shard-2) — see the post notes $(st)"
 else
   echo "llama.cpp pp512 tg128: $LL $s"
+fi
 fi
 for r in 1 2 3; do rest; s=$(st)
   echo "ruby prefill 512 r$r: $($RUN $RB/g9-gen "$M" --pp 512 2>&1 | grep -oE 'run 2: [0-9.]+ s \([0-9.]+ tok/s\)') $s"; done
