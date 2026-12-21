@@ -28,8 +28,8 @@ P="The history of the Roman Empire"
 
 echo "== $(basename "$M") $(st)"
 rest; s=$(st)
-LL=$(($RUN $LB/llama-bench -m "$M" -ngl 99 -fa 1 -ot per_layer_token_embd=CPU -p 512 -n 128 -r 3 2>/dev/null |
-  grep -E 'pp512|tg128' | awk -F'|' '{print $(NF-1)}' | tr -s ' ' | tr '\n' ' '))
+LL=$($RUN $LB/llama-bench -m "$M" -ngl 99 -fa 1 -ot per_layer_token_embd=CPU -p 512 -n 128 -r 3 2>/dev/null |
+  grep -E 'pp512|tg128' | awk -F'|' '{print $(NF-1)}' | tr -s ' ' | tr '\n' ' ')
 if [ -z "$LL" ]; then
   # this ring is arch qwen4exp with the PLE ngram table as shard-2; an upstream llama.cpp may refuse it.
   echo "llama.cpp pp512 tg128: NOT LOADED (arch qwen4exp / PLE shard-2) — see the post notes $(st)"
