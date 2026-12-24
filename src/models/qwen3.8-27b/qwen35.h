@@ -480,7 +480,7 @@ private:
     int qsa_kb_ = 0, qsa_H_ = 0, qsa_W_ = 0, qsa_S_ = 0;         // blocks picked; host KV ring half / ring rows (n_ctx without host KV) / cache slots
     int64_t qsa_ldsc_ = 0;
     int qsa_ldsel_ = 0;
-    DevBuf qir_, qiq_, qsc_, qsel_, qpart_;                      // indexer q (raw, normed + rotated), scores, lists, attention partials
+    DevBuf qir_, qiq_, qsc_, qsel_, qpart_, qq8_;                // indexer q (raw, normed + rotated), scores, lists, attention partials, q8_0 Q scratch
     std::vector<uint8_t *> hk_, hv_, hik_, hkd_, hvd_;           // host KV: pinned K / V / raw indexer rows (n_ctx), device views
     std::vector<DevBuf> kmap_, krev_, kstamp_;                   // host KV per layer: block -> slot, slot -> block, slot's last step
     DevBuf kneed_, kst_, kmiss_;

@@ -3183,9 +3183,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
-    if (nt > NMAX && gemm_ && !kvq8_ && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs over the f16 cache
+    static const bool apf_q8 = !getenv("G9_ATTN_PF_Q8") || atoi(getenv("G9_ATTN_PF_Q8")) != 0;
+    if (nt > NMAX && gemm_ && (!kvq8_ || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
         gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
-                    c.attn_scale);
+                    c.attn_scale, kvq8_ ? 1 : 0);
         out_attn(il, nt);
         return;
     }
@@ -3220,9 +3221,12 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         const dim3 gr(c.n_head_kv, nch);
 #define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
+        static const bool a2_q4 = getenv("G9_ATTN2_Q4") && atoi(getenv("G9_ATTN2_Q4")) != 0;
         if (a2) {
             if (kvq8_) k_attn_split2<6, true, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
             else k_attn_split2<6, false, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
+        } else if (a2_q4 && kvq8_ && c.n_head / c.n_head_kv == 8) {
+            k_attn_split2<8, true, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
         } else
         switch (c.n_head / c.n_head_kv) {
             case 1: G9_AS(1); break; case 2: G9_AS(2); break; case 3: G9_AS(3); break; case 4: G9_AS(4); break;

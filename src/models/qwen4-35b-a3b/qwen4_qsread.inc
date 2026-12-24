@@ -12,6 +12,266 @@
 typedef float qs_f8 __attribute__((ext_vector_type(8)));
 typedef float qs_f16 __attribute__((ext_vector_type(16)));
 typedef float qs_f4 __attribute__((ext_vector_type(4)));
+typedef int qs_i4 __attribute__((ext_vector_type(4)));
+
+// 32-lane (half-wave) reductions on gfx906 using 1-cycle DPP + ds_swizzle (zero ds_bpermute_b32)
+static __device__ __forceinline__ float qs_max32(float v) {
+#if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101F)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, false)));
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 64));
+    return v;
+#endif
+}
+
+static __device__ __forceinline__ float qs_sum32(float v) {
+#if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101F));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    return v;
+#endif
+}
+
+static __device__ __forceinline__ float qs_max8(float v) {
+#if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101F)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, false)));
+    return v;
+#else
+    v = fmaxf(v, __shfl_xor(v, 4, 64));
+    v = fmaxf(v, __shfl_xor(v, 2, 64));
+    v = fmaxf(v, __shfl_xor(v, 1, 64));
+    return v;
+#endif
+}
+
+// Quantize a Q group [n][nh][256] (fp32) to q8_0 rows of 288 B ([0..31]: 8 float scales, [32..287]: 64 int32 packed int8).
+// Grid (nh, n), block 64 (1 wave per head, 4 contiguous dims per lane, 0 LDS).
+constexpr int QS_Q8_ROW = 288;
+__global__ void __launch_bounds__(64) k_qs_q2q8(const float * __restrict__ q, uint8_t * __restrict__ dst, int nh) {
+    const int h = blockIdx.x, qq = blockIdx.y, t = threadIdx.x;
+    const float4 xv = ((const float4 *) (q + ((int64_t) qq * nh + h) * 256))[t];
+    float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+    amax = qs_max8(amax);
+    const float d = amax * (1.0f / 127.0f);
+    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    auto q8c = [](float x) -> uint32_t {
+        int v = (int) rintf(x);
+        v = v < -127 ? -127 : (v > 127 ? 127 : v);
+        return (uint32_t) (int8_t) v & 0xFFu;
+    };
+    const uint32_t pk = q8c(xv.x * id) | (q8c(xv.y * id) << 8) | (q8c(xv.z * id) << 16) | (q8c(xv.w * id) << 24);
+    uint8_t * row = dst + ((int64_t) qq * nh + h) * QS_Q8_ROW;
+    ((uint32_t *) (row + 32))[t] = pk;
+    if ((t & 7) == 0) ((float *) row)[t >> 3] = d;
+}
+
+// Q8_0 KV selected-attention scores + per-32-key softmax (same eo / ml outputs as k_qs_e2 so k_qs_w is reused).
+// A lane holds one selected key (RB = 272 B: 16 B of 8 fp16 scales + 256 B int8 = 8 x 32-byte blocks across 4 L1 lines).
+// Double-buffers 1 block (32 B = 2 x uint4) at a time so both DOT4=true and DOT4=false stay <= 64 VGPRs (OCC=4, 0 spills, 0 LDS).
+// DOT4 = true: scalar-loaded qq8_ + hardware v_dot4_i32_i8 (4x FP32 throughput).
+// DOT4 = false: scalar-loaded fp32 q x int8 K * scale (exact arithmetic of k_attn_sel<8, true>).
+template <int BW, bool DOT4>
+__global__ void __launch_bounds__(64 * BW) k_qs_e2_q8(const void * __restrict__ qptr, const uint8_t * __restrict__ K,
+        const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
+        float * __restrict__ eo, float * __restrict__ ml, int nkv, int nh, float scale) {
+    constexpr int G = 8, HD = 256, RB = 16 + HD;
+    const int wv = blockIdx.x * BW + threadIdx.x / 64, l = threadIdx.x % 64, kvh = blockIdx.y, qq = blockIdx.z;
+    if (wv >= QS_KEYS / 64) return;
+    const int * ls = sel + (int64_t) qq * ldsel;
+    const int c = wv * 64 + l, en = c >> 2, r = c & 3, nf = ls[KB];
+    int id = -1;
+    if (en < nf) id = ls[en];
+    else if (en == nf && r < ls[KB + 2]) id = ls[KB + 1];
+    const int pr = id < 0 ? -1 : (!map ? id : id >= hcb ? id % Wb : Wb + map[id]) * 4 + r;
+    const uint8_t * kr = K + (int64_t) max(pr, 0) * ((int64_t) nkv * RB) + kvh * RB;
+    const uint4 ksc_raw = *(const uint4 *) kr;   // 16-byte aligned (RB = 272 = 17 * 16): all 8 fp16 scales in registers
+    const uint4 * kq = (const uint4 *) (kr + 16);
+    auto u16_to_f32 = [](uint32_t bits) -> float {
+        __half h;
+        uint16_t u = (uint16_t) bits;
+        __builtin_memcpy(&h, &u, 2);
+        return __half2float(h);
+    };
+    float s[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) s[h] = 0.0f;
+    uint4 kw0 = kq[0], kw1 = kq[1];   // block 0 (32 dims)
+#pragma unroll 1
+    for (int bl = 0; bl < 8; ++bl) {
+        uint4 kn0, kn1;
+        if (bl < 7) {
+            asm volatile("" : "+v"(kq));
+            kn0 = kq[2 * (bl + 1) + 0];
+            kn1 = kq[2 * (bl + 1) + 1];
+        }
+        const uint32_t sc_pair = (bl < 2) ? ksc_raw.x : ((bl < 4) ? ksc_raw.y : ((bl < 6) ? ksc_raw.z : ksc_raw.w));
+        const float dk = u16_to_f32((bl & 1) ? (sc_pair >> 16) : (sc_pair & 0xFFFFu));
+        if constexpr (DOT4) {
+            const QS_CAS uint8_t * qb = (const QS_CAS uint8_t *) qptr + ((int64_t) qq * nh + kvh * G) * QS_Q8_ROW;
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const QS_CAS uint8_t * qh = qb + h * QS_Q8_ROW;
+                const QS_CAS float * qd = (const QS_CAS float *) qh;
+                const QS_CAS qs_i4 * qp = (const QS_CAS qs_i4 *) (qh + 32 + bl * 32);
+                const qs_i4 y0 = qp[0], y1 = qp[1];
+                int i0 = 0;
+                i0 = __builtin_amdgcn_sdot4(y0[0], (int) kw0.x, i0, false);
+                i0 = __builtin_amdgcn_sdot4(y0[1], (int) kw0.y, i0, false);
+                i0 = __builtin_amdgcn_sdot4(y0[2], (int) kw0.z, i0, false);
+                i0 = __builtin_amdgcn_sdot4(y0[3], (int) kw0.w, i0, false);
+                i0 = __builtin_amdgcn_sdot4(y1[0], (int) kw1.x, i0, false);
+                i0 = __builtin_amdgcn_sdot4(y1[1], (int) kw1.y, i0, false);
+                i0 = __builtin_amdgcn_sdot4(y1[2], (int) kw1.z, i0, false);
+                i0 = __builtin_amdgcn_sdot4(y1[3], (int) kw1.w, i0, false);
+                s[h] = fmaf((float) i0, dk * qd[bl], s[h]);
+            }
+        } else {
+            const QS_CAS float * qp = (const QS_CAS float *) qptr + ((int64_t) qq * nh + kvh * G) * HD + 32 * bl;
+            auto dot8 = [&](uint32_t v0, uint32_t v1, const QS_CAS float * qs, float dkv) {
+                const float k0 = (float) (int8_t) (v0 & 0xFFu);
+                const float k1 = (float) (int8_t) ((v0 >> 8) & 0xFFu);
+                const float k2 = (float) (int8_t) ((v0 >> 16) & 0xFFu);
+                const float k3 = (float) (int8_t) (v0 >> 24);
+                const float k4 = (float) (int8_t) (v1 & 0xFFu);
+                const float k5 = (float) (int8_t) ((v1 >> 8) & 0xFFu);
+                const float k6 = (float) (int8_t) ((v1 >> 16) & 0xFFu);
+                const float k7 = (float) (int8_t) (v1 >> 24);
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const qs_f8 y = *(const QS_CAS qs_f8 *) (qs + h * HD);
+                    float ps = 0.0f;
+                    ps = fmaf(y[0], k0, ps); ps = fmaf(y[1], k1, ps);
+                    ps = fmaf(y[2], k2, ps); ps = fmaf(y[3], k3, ps);
+                    ps = fmaf(y[4], k4, ps); ps = fmaf(y[5], k5, ps);
+                    ps = fmaf(y[6], k6, ps); ps = fmaf(y[7], k7, ps);
+                    s[h] = fmaf(ps, dkv, s[h]);
+                }
+            };
+            dot8(kw0.x, kw0.y, qp + 0, dk);
+            dot8(kw0.z, kw0.w, qp + 8, dk);
+            dot8(kw1.x, kw1.y, qp + 16, dk);
+            dot8(kw1.z, kw1.w, qp + 24, dk);
+        }
+        if (bl < 7) { kw0 = kn0; kw1 = kn1; }
+    }
+    const int k = l & 31, ch = c >> 5;
+    const int64_t r0 = (int64_t) qq * nh + kvh * G;
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const float x = pr >= 0 ? s[h] * scale : -INFINITY;
+        const float mx = qs_max32(x);
+        const float e = x == -INFINITY ? 0.0f : expf(x - mx);
+        const float sum = qs_sum32(e);
+        eo[(r0 + h) * QS_KEYS + c] = e;
+        if (k == 0) { float * m = ml + ((r0 + h) * QS_LDC + ch) * 2; m[0] = mx; m[1] = sum; }
+    }
+}
+
+// Q8_0 KV selected-attention V accumulation: 2 waves (128 threads), 2 contiguous dims per lane (uint16_t coalesced
+// 128-byte wave loads), packs (vq16 | (vs16 << 16)) into 1 VGPR per row so it fits <= 64 VGPRs (OCC=4, 0 spills, 0 LDS).
+template <int BW>
+__global__ void __launch_bounds__(64 * BW) k_qs_v2_q8(const uint8_t * __restrict__ V, const int * __restrict__ sel, int ldsel, int KB,
+        const int * __restrict__ map, int hcb, int Wb, const float * __restrict__ ei, const float * __restrict__ wd,
+        const float * __restrict__ gate, float * __restrict__ out, int nkv, int nh) {
+    constexpr int G = 8, HD = 256, RB = 16 + HD;
+    const int qd = blockIdx.x * BW + threadIdx.x / 64, l = threadIdx.x % 64, kvh = blockIdx.y, qq = blockIdx.z;
+    const int d = qd * 128 + 2 * l, sb = d >> 5;
+    const QS_CAS int * ls = (const QS_CAS int *) (sel + (int64_t) qq * ldsel);
+    const int64_t r0 = (int64_t) qq * nh + kvh * G, rs = (int64_t) nkv * RB;
+    const QS_CAS float * ep = (const QS_CAS float *) (ei + r0 * QS_KEYS), * wp = (const QS_CAS float *) (wd + r0 * QS_LDW);
+    const uint8_t * vb = V + kvh * RB;
+    const int nf = ls[KB], tail = ls[KB + 2], idt = ls[KB + 1], nch = (nf * 4 + tail + 31) / 32;
+    auto load = [&](int en, uint32_t (&v)[4]) {
+        int id = en < nf ? ls[min(en, KB - 1)] : idt;
+        const bool ok = en < nf || (en == nf && tail > 0);
+        if (map) id = id >= hcb ? id % Wb : Wb + ((const QS_CAS int *) map)[ok ? id : 0];
+        const uint8_t * vr = vb + (ok ? (int64_t) id * 4 : 0) * rs;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            uint32_t pk = 0u;
+            if (en < nf || (en == nf && r < tail)) {
+                const uint8_t * row = vr + (int64_t) r * rs;
+                const uint32_t q2 = *(const uint16_t *) (row + 16 + d);
+                const uint32_t sc = ((const uint16_t *) row)[sb];
+                pk = q2 | (sc << 16);
+            }
+            v[r] = pk;
+        }
+    };
+    auto u16_to_f32 = [](uint32_t bits) -> float {
+        __half h;
+        uint16_t u = (uint16_t) bits;
+        __builtin_memcpy(&h, &u, 2);
+        return __half2float(h);
+    };
+    float n[G][2];
+#pragma unroll
+    for (int h = 0; h < G; ++h) n[h][0] = n[h][1] = 0.0f;
+    uint32_t cur[4], nxt[4];
+    if (nch > 0) load(0, cur);
+    for (int c = 0; c < nch; ++c) {
+        float a[G][2];
+#pragma unroll
+        for (int h = 0; h < G; ++h) a[h][0] = a[h][1] = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < 8; ++b) {
+            const int cn = b < 7 ? c : c + 1, bn = b < 7 ? b + 1 : 0;
+            if (cn < nch) load(cn * 8 + bn, nxt);
+            float fv0[4], fv1[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t pk = cur[k];
+                const float sc = u16_to_f32(pk >> 16);
+                fv0[k] = sc * (float) (int8_t) (pk & 0xFFu);
+                fv1[k] = sc * (float) (int8_t) ((pk >> 8) & 0xFFu);
+            }
+#pragma unroll
+            for (int h0 = 0; h0 < G; h0 += 2) {
+                qs_f4 y[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) y[j] = *(const QS_CAS qs_f4 *) (ep + (h0 + j) * QS_KEYS + c * 32 + b * 4);
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float yk = y[j][k];
+                        a[h0 + j][0] = fmaf(yk, fv0[k], a[h0 + j][0]);
+                        a[h0 + j][1] = fmaf(yk, fv1[k], a[h0 + j][1]);
+                    }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) cur[k] = nxt[k];
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float wc = wp[h * QS_LDW + c];
+            n[h][0] = fmaf(wc, a[h][0], n[h][0]);
+            n[h][1] = fmaf(wc, a[h][1], n[h][1]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int64_t o = (r0 + h) * HD + d + i;
+            out[o] = (n[h][i] / wp[h * QS_LDW + 65]) * (1.0f / (1.0f + expf(-gate[o])));
+        }
+}
 // ml: [q][row h][chunk](m, l). e: [q][row h][key]
 template <int BW>
 __global__ void __launch_bounds__(64 * BW) k_qs_e(const float * __restrict__ q, const uint8_t * __restrict__ K, const int * __restrict__ sel, int ldsel, int KB,

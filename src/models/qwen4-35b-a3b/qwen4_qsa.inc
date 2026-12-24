@@ -388,10 +388,16 @@ int Qwen35::qsa_slots() { static const int s = getenv("G9_KV_SLOTS") ? std::max(
 int Qwen35::qsa_group() { static const int g = getenv("G9_QSA_QG") ? std::max((int) NMAX, atoi(getenv("G9_QSA_QG"))) : 64; return g; }
 
 // G9_QSA_RD: queries a launch of the prompt attention without partials (qwen4_qsread.inc); 0: k_attn_sel + k_attn_combine.
-// 0 with a q8_0 KV; host KV keeps groups of QG (its cache slots are planned a group)
+// G9_QSA_RD_Q8 (default 1): enable k_qs_e2_q8 / k_qs_v2_q8 for q8_0 KV (0: fall back to k_attn_sel).
+// For q8_0 KV the default group is 256 so qpart_ stays inside the existing QSA_NCH * QG partial allocation (0 extra VRAM).
+// Host KV keeps groups of QG (its cache slots are planned a group).
 int Qwen35::qsa_read_group() const {
-    static const int g = getenv("G9_QSA_RD") ? std::max(0, atoi(getenv("G9_QSA_RD"))) : 512;
-    return kvq8_ || g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
+    static const char * ev = getenv("G9_QSA_RD");
+    static const int g_env = ev ? std::max(0, atoi(ev)) : -1;
+    static const bool q8_on = !getenv("G9_QSA_RD_Q8") || atoi(getenv("G9_QSA_RD_Q8")) != 0;
+    if (kvq8_ && !q8_on) return 0;
+    const int g = g_env >= 0 ? g_env : (kvq8_ ? 256 : 512);
+    return g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
 }
 
 // rows of an attention layer's K / V buffers: n_ctx, or (host KV) the ring and the cache slots
@@ -434,6 +440,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     const int AG = qsa_read_group();
     qsel_.alloc((size_t) std::max(QG, AG) * qsa_ldsel_ * 4);
     qpart_.alloc(std::max((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) AG * c.n_head * QS_ROW * 4));
+    if (kvq8_ && AG > 0) qq8_.alloc((size_t) AG * c.n_head * QS_Q8_ROW);
     if (!kvh_) return;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t host = kvh_alloc(o.reader ? 1 : o.n_ctx);
@@ -691,6 +698,18 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     if (qsa_read_group() >= n && n > NMAX) {
         float * e = qpart_.as<float>(), * ml = e + (size_t) rows * QS_KEYS, * wd = ml + (size_t) rows * QS_LDC * 2;
         const uint8_t * K = (const uint8_t *) kv_k_[il].p, * V = (const uint8_t *) kv_v_[il].p;
+        if (kvq8_) {
+            static const bool dot4 = !getenv("G9_QSA_Q8_DOT4") || atoi(getenv("G9_QSA_Q8_DOT4")) != 0;
+            if (dot4) {
+                k_qs_q2q8<<<dim3(nh, n), 64, 0, st_>>>(q_.as<float>() + qo, (uint8_t *) qq8_.p, nh);
+                k_qs_e2_q8<1, true><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(qq8_.p, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+            } else {
+                k_qs_e2_q8<1, false><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+            }
+            k_qs_w<<<rows, 64, 0, st_>>>(ml, wd);
+            k_qs_v2_q8<2><<<dim3(1, c.n_head_kv, n), 128, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+            return;
+        }
         static const bool pfa = !getenv("G9_PF_ATT") || atoi(getenv("G9_PF_ATT")) != 0;   // k_qs_e2 / k_qs_v2 (qwen4_qsread.inc), same bits
         if (pfa) k_qs_e2<1><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
         else

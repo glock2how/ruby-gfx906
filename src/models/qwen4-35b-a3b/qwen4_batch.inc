@@ -215,9 +215,9 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B, const int *offsets) {
         xn_.as<float>(), E, B);
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     const int keep = slot_;
-    // all columns in the dense range on an f16 cache: their attention runs as one launch a step (G9_ATTN_B=0: off)
+    // all columns in the dense range: their attention runs as one launch a step (G9_ATTN_B=0: off)
     static const bool ab = !getenv("G9_ATTN_B") || atoi(getenv("G9_ATTN_B")) != 0;
-    bool dense = ab && (!kvq8_ || offsets) && !attn_old_ && !img_pos_ && c.n_head == 8 * c.n_head_kv && c.n_head <= 48;
+    bool dense = ab && !attn_old_ && !img_pos_ && c.n_head == 8 * c.n_head_kv && c.n_head <= 48;
     for (int b = 0; dense && b < B; ++b) { use_slot(slots[b]); dense = !(qsa_on_ && (n_past_ + (offsets ? offsets[b] : b % vc_)) + 1 > (P > 0 ? c.idx_topk + P - 1 : o_.n_ctx)); }
     // q4-slotsmax: every column past the dense range: q4_attn_col's selection launches once for all B columns
     // (qwen4_slots_qsa.inc), not once a column; host KV: each column's kvh_get on its slot between top-K and the
@@ -339,7 +339,7 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     const QwenConfig & c = c_;
     const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
     static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
-    if (!on || nt < 2 || nt > 8 || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
+    if (!on || nt < 2 || nt > 8 || hd != 256 || nh != 8 * nkv || kvh_ || attn_old_) return false;
     AttnBTab tab{};
     for (int b = 0; b < nt; ++b) {
         AttnBCol & a = tab.c[b];
@@ -351,7 +351,8 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
-    k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
+    auto split = kvq8_ ? k_attn_split_b<8, true> : k_attn_split_b<8>;
+    split<<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
     if (r8) {
         Q4R8Chunks chunks{};
         for (int b = 0; b < nt; ++b) chunks.n[b] = tab.c[b].nch;
