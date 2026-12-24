@@ -687,6 +687,7 @@ int main(int argc, char ** argv) {
             if (ng > 0 && m.n_past() + ng + 1 > n_ctx) ng = 0;
             const bool d0 = ng == 0 || ctl.mtp_first();   // the MTP head drafts token 0 (else it only takes the pairs)
             m.mtp_vocab = ctl.draft_vocab();
+            m.ple_prefetch_tok(y);
             pbeg();
             const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
             pmid();

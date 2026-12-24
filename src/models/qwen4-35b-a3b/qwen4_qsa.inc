@@ -28,7 +28,8 @@
 // indexer queries: per (head, token) rms(q_proj . x) q_norm, then the rotation of k_idx_pool at the token's position
 // (text: all four M-RoPE components equal). Grid (heads, tokens), block DI (= 128).
 __global__ void __launch_bounds__(128) k_idx_q(const float * __restrict__ qr, const float * __restrict__ qn, float * __restrict__ qo,
-                                               int nh, float eps, RopeP rp, int p0, const int * img_pos) {
+                                               int nh, float eps, RopeP rp, int p0, const int * img_pos, const int * d_gp = nullptr) {
+    if (d_gp) p0 = d_gp[0] + d_gp[1];
     constexpr int DI = 128;
     __shared__ float sh[DI + 8];
     const int h = blockIdx.x, tk = blockIdx.y, t = threadIdx.x;
@@ -102,7 +103,8 @@ __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi
 // G9_QSA_SC_C (default 1): 0 falls back to k_qsa_score.
 template <int NH, int NT_MAX>
 __global__ void __launch_bounds__(256) k_qsa_score_c(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
-                                                     int64_t ldsc, int nq, int t0, int P, float scale) {
+                                                     int64_t ldsc, int nq, int t0, int P, float scale, const int * d_gp = nullptr) {
+    if (d_gp) t0 = d_gp[0];
     constexpr int DI = 128;
     __shared__ float qs[NT_MAX][NH * DI];
     const int tid = threadIdx.x;
@@ -153,7 +155,8 @@ __device__ __forceinline__ int qsa_scan(bool f, int * wsum, int * tot) {
 // score bits (scores >= 0: the bits order as the values), then the picks in block order: every score above it and
 // the highest-id ties. sel[q]: KB block ids ascending, then [KB] = picks, [KB + 1] = the tail block, [KB + 2] = tail cells.
 __global__ void __launch_bounds__(1024) k_qsa_topk(const float * __restrict__ sc, int64_t ldsc, int t0, int P, int KB,
-                                                   int * __restrict__ sel, int ldsel) {
+                                                   int * __restrict__ sel, int ldsel, const int * d_gp = nullptr) {
+    if (d_gp) t0 = d_gp[0];
     __shared__ int hist[2048], wsum[16], sh_d, sh_above;
     const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
     const int tok = t0 + q, nv = (tok + 1) / P;
@@ -867,25 +870,25 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
     }
     const int nq = nt - s0, NHI = c.idx_heads, DI = c.idx_dim;
     mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
-    k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr);
+    k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr, gpos_dev_);
     const int QG = qsa_group(), AG = std::max(QG, qsa_read_group());
     const float scale = 1.0f / sqrtf((float) DI);
     for (int a0 = 0; a0 < nq; a0 += AG) {
     const int na = std::min(AG, nq - a0);
     for (int g0 = a0; g0 < a0 + na; g0 += QG) {
-        const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
+        const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = gpos_dev_ ? gpos_nbm_ : ((t0 + ng) / P);
         static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
         static const bool sgc = !getenv("G9_QSA_SC_C") || atoi(getenv("G9_QSA_SC_C")) != 0;   // 0: legacy k_qsa_score for decode
         if (sg && ng >= 8)
             k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                 ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        else if (sgc && ng >= 1 && ng <= 5 && nbm >= 256)
+        else if ((gpos_dev_ || (sgc && nbm >= 256)) && ng >= 1 && ng <= 5)
             k_qsa_score_c<4, 5><<<dim3((nbm + 15) / 16, 1), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
-                ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+                ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale, gpos_dev_);
         else
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
+        k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_, gpos_dev_);
     }
     qsa_attn_q(il, s0 + a0, 0, na, r8 && na == nt);
     }

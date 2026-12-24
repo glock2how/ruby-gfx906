@@ -63,7 +63,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : 3;   // most columns it takes: from 4 (two cards) or 5 the launches below are faster
-            static const int r6_max = getenv("G9_R6_MAXNT") ? std::max(1, std::min(5, atoi(getenv("G9_R6_MAXNT")))) : 5;
+            static const int r6_max = getenv("G9_R6_MAXNT") ? std::max(1, std::min(5, atoi(getenv("G9_R6_MAXNT")))) : 3;
             if (r6 && nt <= r6_max && inject && !card_shared && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == 5) {
                 q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
                 hinj_p_ ^= 1;
@@ -330,13 +330,13 @@ bool Qwen35::ple_ahead(const int32_t * toks, int n, PleAhead & ah) {
 void Qwen35::ple_gather() {
     const QwenConfig & c = c_;
     const int PD = c.ple_dim, E = c.n_embd, n = ple_n_, nh = (c.ple_ngram - 1) * c.ple_heads_per;
-    const auto t0 = std::chrono::steady_clock::now();
     const GGUFFile & pf = pf_ ? *pf_ : f_;
     const uint8_t * base = pf.data(*pemb_t_);
     const size_t rb = ggml_row_size(pemb_t_->type, PD);
     const auto * tr = ggml_get_type_traits(pemb_t_->type);
     float * pin = q4_stage(1, n);
     float * out_buf = pin ? pin : prow_.data();
+    const auto t0 = std::chrono::steady_clock::now();
 
     if (ple_io_ && pla_need_ && pla_ && pla_->direct) {
         while (pla_->at.load(std::memory_order_acquire) < pla_need_)
@@ -462,13 +462,84 @@ void Qwen35::qsa_index(int il, int nt, int pbase, bool defer) {
     // the selection itself: q4_attn (qwen4_qsa.inc)
 }
 
-void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
+__global__ void k_q4_set_gpos(int * d, int pbase, int pos_off) {
+    d[0] = pbase;
+    d[1] = pos_off;
+}
+
+bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool run_lm) {
     const QwenConfig & c = c_;
     const int HW = c.hcw();
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;   // dense == upstream's selection up to here
     if (pbase + nt > lim && !qsa_dense_ && !qsa_on_)
         throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
     q4_record_pool_positions(pbase, nt);
+    const bool is_qsa = qsa_on_ && pbase >= lim;
+    static const bool g_on = (!getenv("G9_Q4_GRAPH") || atoi(getenv("G9_Q4_GRAPH")) != 0) &&
+                             !getenv("G9_MOE_STAT") && !getenv("G9_R5_CHECK");
+    const bool use_graph = g_on && DGraphs::enabled() && run_lm && mode <= 1 && kv_type_ == KV_TQ4 &&
+                           !parts_ && !prof_lm && !split_ && !comm_ && !rs_ && !img_pos_ && !kvh_ && !clef_dst_ && !dfl_ && !o_.reader &&
+                           !attn_old_ && !g_q4_slots && nt >= 1 && nt <= 5 && q4_r8_on() && c.ple_layer == 1 &&
+                           c.n_head == 16 && c.n_head_kv == 2 && c.head_dim == 256 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
+                           (is_qsa || (pbase + nt <= lim && pbase + nt <= attn_nch() * 32));
+    if (use_graph) {
+        static const int logged = fprintf(stderr, "qwen4: G9_Q4_GRAPH=1 active (HIP Graph layers 1..%d + lm_head)\n", c.n_layer - 1);
+        (void) logged;
+        // Layer 0 runs outside the graph so ple_gather() overlaps NVMe PLE I/O with Layer 0
+        // and hipEventSynchronize(pin_ev_) never executes inside stream capture.
+        hc_pre(L(0, "hc_attn_"), hres_.as<float>(), nt, true, nullptr);
+        if (c.is_recr[0]) {
+            if (mode == 0) layer_gdn(0); else layer_gdn_n(0, nt);
+        } else {
+            layer_attn(0, pos4, nt, pbase);
+        }
+        hc_pre(L(0, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
+        layer_moe(0, nt);
+        if (ple_n_ > 0) ple_gather();
+        if (!d_gpos_.p) d_gpos_.alloc(16);
+        k_q4_set_gpos<<<1, 1, 0, st_>>>((int *) d_gpos_.p, pbase, pos_off_);
+        int bucket = 0;
+        if (is_qsa) {
+            const int nbm_raw = (pbase + nt) / c.idx_pool;
+            bucket = std::max(1, (nbm_raw + 1023) / 1024);
+            gpos_nbm_ = bucket * 1024;
+            gpos_nch_ = 0;
+        } else {
+            bucket = std::max(1, (pbase + nt + 255) / 256);
+            gpos_nch_ = bucket * 8;
+            gpos_nbm_ = 0;
+        }
+        const int variant = (mode & 1) | ((slot_ & 15) << 1) | ((pcp_ & 1) << 5) | ((hinj_p_ & 1) << 6) |
+                            ((n_past_ & 1) << 7) | ((card_shared ? 1 : 0) << 8) | ((is_qsa ? 1 : 0) << 9) |
+                            ((q4_pool_pos_.p ? 1 : 0) << 10) | ((hcc_ & 15) << 11) | (bucket << 15);
+        const uint64_t gkey = DGraphs::key(nt, variant);
+        if (dg_.captures() >= 32 && !dg_.has(gkey)) dg_.invalidate();
+        gpos_dev_ = (const int *) d_gpos_.p;
+        q8_src_ = nullptr;
+        const int hinj_save = hinj_p_;
+        dg_.launch(gkey, st_, [&] {
+            const float * gp = t_.as<float>();
+            for (int il = 1; il < c.n_layer; ++il) {
+                if (il == c.ple_layer) { if (gp) hc_post(nt); gp = nullptr; ple_apply(nt); }
+                hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, gp);
+                if (c.is_recr[il]) {
+                    if (mode == 0) layer_gdn(il); else layer_gdn_n(il, nt);
+                } else {
+                    layer_attn(il, pos4, nt, pbase);
+                }
+                hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
+                layer_moe(il, nt);
+                gp = t_.as<float>();
+            }
+            hc_pre("output_hc_", hres_.as<float>(), nt, false, gp);
+            G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));
+            mv(q4_lm(f_), xn_.as<float>(), c.n_embd, logits_.as<float>(), nt);
+        });
+        gpos_dev_ = nullptr;
+        q8_src_ = nullptr;
+        hinj_p_ = hinj_save;
+        return true;
+    }
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
     part(-nt);
@@ -503,6 +574,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
     G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));   // the MTP h (the final residual)
     part(PMIX, true);
+    return false;
 }
 
 // G9_HC_CV (default 1): hc mixer columns a block in the MTP verify (forward_n) and a multi-pair draft step: the weights
@@ -521,8 +593,8 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     const int32_t tk = token;
     if (c.ple_layer >= 0) ple_prep(&tk, 1);
-    q4_body(1, pos4, n_past_, 0);
-    mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
+    if (!q4_body(1, pos4, n_past_, 0, pos4in == nullptr))
+        mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
     if (c.ple_layer >= 0) ple_commit(&tk, 1);
     dfl_feed(0, 1, n_past_);
     ++n_past_;
@@ -581,13 +653,14 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     if (c.ple_layer >= 0) ple_prep(toks, n);
     const int pp0 = n_past_ + pos_off_;
     int pos4[4] = {pp0, pp0, pp0, pp0};
+    bool ran_lm = false;
     {
         HcCols hc(hcc_, q4_hc_cv());
-        q4_body(n, pos4, n_past_, 1);
+        ran_lm = q4_body(n, pos4, n_past_, 1, !clef_dst_ && !prof_lm);
     }
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     if (clef_dst_) clef_append(n);
-    else mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
+    else if (!ran_lm) mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
     last_n_ = n;
 }
 
@@ -835,7 +908,9 @@ bool Qwen35::q4_moe(int il, int nt) {
     // q4-slotsmax: decode_batch B > 1 reads each expert's gate / up rows once for all its tokens (k_q4_gu_g, qwen4_slots.inc);
     // G9_GU_G = shared-expert tokens a block (default 2), 0: k_q4_gu
     static const int gug = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : 2;
-    static const int gmin = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : 8;   // from B = gmin (B = 2 / 4 lose 4 / 1 %)
+    static const int gmin_env = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : -1;
+    // IQ4_XS + Q8_0 shared expert: spill-free k_q4_gu_g<IQ4_XS, Q8_0, 5> deduplicates routed experts from nt=4 (+30 tok/s at MTP=3).
+    const int gmin = gmin_env >= 0 ? gmin_env : ((tg == GGML_TYPE_IQ4_XS && s8) ? 4 : 8);
     // G9_R3_MOE: 1 both, 2 paired GU only, 3 tiled down only. Keep explicit
     // grouped GU choices. The Q8_0 draft layer is excluded.
     static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;

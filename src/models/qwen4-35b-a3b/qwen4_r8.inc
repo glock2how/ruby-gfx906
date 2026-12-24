@@ -27,7 +27,17 @@ struct Q4R8Index {
 // including on replay after a rejected draft. In-VRAM KV only (no wrap).
 __global__ void __launch_bounds__(256) k_q4_r8_prep(const float * qg, const float * kin, const float * vin,
         const float * qn, const float * kn, float * qout, float * gate, uint8_t * kc, uint8_t * vc,
-        int nh, int nkv, int hd, float eps, RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * pp, Q4R8Index ix) {
+        int nh, int nkv, int hd, float eps, RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * pp, Q4R8Index ix,
+        const int * d_gp = nullptr) {
+    if (d_gp) {
+        const int pb = d_gp[0], po = d_gp[1];
+        const int64_t rb = kv_row_bytes(q8, hd);
+        kc += (size_t) pb * nkv * rb;
+        vc += (size_t) pb * nkv * rb;
+        p0 = p1 = p2 = p3 = pb + po;
+        ix.pbase = pb;
+        ix.pos_off = po;
+    }
     if ((int) blockIdx.x < nh + nkv) {
         attn_prep_body(qg, kin, vin, qn, kn, qout, gate, kc, vc, nh, nkv, hd, eps, rp, p0, p1, p2, p3, q8, pp);
         return;

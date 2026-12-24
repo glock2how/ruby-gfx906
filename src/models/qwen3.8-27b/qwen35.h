@@ -13,6 +13,7 @@
 #include <map>
 #include <vector>
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
 #include "ple_io.h"
 #include "model.h"
@@ -420,7 +421,12 @@ private:
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
-    void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
+    bool q4_body(int nt, const int pos4[4], int pbase, int mode, bool run_lm = false); // returns true if lm_head ran inside graph
+    DGraphs dg_;                                                 // G9_Q4_GRAPH: captured trunk+lm_head decode/forward_n graphs
+    DevBuf d_gpos_;                                              // 4 ints on device [pbase, pos_off, 0, 0] for graph replay
+    const int * gpos_dev_ = nullptr;                             // non-null while capturing/running inside a Q4 graph
+    int gpos_nch_ = 0;                                           // fixed dense nch while capturing inside a Q4 graph
+    int gpos_nbm_ = 0;                                           // fixed QSA block grid while capturing inside a Q4 graph
                                                                  // h -> hbuf_, the final mixer's output -> xn_
     // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
     // (the previous block's combine, fused into the mixer's norm on the decode path)

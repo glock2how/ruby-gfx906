@@ -1683,7 +1683,9 @@ static __device__ __forceinline__ void attn_split_tq4_body(const float * __restr
 
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_tq4(const float * __restrict__ q, const uint8_t * __restrict__ K,
-        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
+        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head,
+        const int * d_gp = nullptr) {
+    if (d_gp) n_kv = d_gp[0] + 1;
     attn_split_tq4_body<G>(q, K, V, part, n_kv, n_head_kv, CH, scale, n_head, gridDim.y);
 }
 
@@ -3060,6 +3062,7 @@ void Qwen35::lend(int s, Qwen35 & r) {
     r.swap_state(S);
     r.build_commit_table(r.ssm_, r.conv_, r.cl_);
     r.kstep_ = kstep_; r.last_n_ = 0; r.q8_src_ = nullptr;
+    r.dg_.invalidate();
 }
 
 void Qwen35::take_back(int s, Qwen35 & r) {
@@ -3067,6 +3070,8 @@ void Qwen35::take_back(int s, Qwen35 & r) {
     std::swap(S.cl, r.cl_);
     r.swap_state(S);
     kstep_ = std::max(kstep_, r.kstep_);   // the lent slot's block stamps stay in the past
+    r.dg_.invalidate();
+    dg_.invalidate();
 }
 
 void Qwen35::set_cus(int n) {
@@ -3079,6 +3084,7 @@ void Qwen35::set_cus(int n) {
         cu_st_.push_back({n, s});
     }
     G9_CK(hipStreamSynchronize(st_));
+    dg_.invalidate();
     st_ = s; cus_ = n;
     if (dfl_) dfl_->set_stream(s);
     if (gemm_) gemm_->set_stream(s);
@@ -3371,15 +3377,15 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             xn_.as<float>(), E, nt);
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
-    uint8_t * kc = (uint8_t *) kv_k_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
-    uint8_t * vc = (uint8_t *) kv_v_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
+    uint8_t * kc = (uint8_t *) kv_k_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
+    uint8_t * vc = (uint8_t *) kv_v_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     if (r8 && idx_on_) {
         const Q4R8Index ix{kidx_.as<float>(), ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
-                           ip_[il].as<__half>(), q4_pool_pos_.as<int>(), pbase, pos_off_};
+                           ip_[il].as<__half>(), q4_pool_pos_.as<int>(), gpos_dev_ ? 0 : pbase, gpos_dev_ ? 0 : pos_off_};
         k_q4_r8_prep<<<dim3(c.n_head + c.n_head_kv + 1, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
-            c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_, ix);
+            c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_, ix, gpos_dev_);
         if (q4_attn(il, pos4, nt, pbase, true)) return;   // selected attention sees the new pools and KV rows
     } else {
         k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
@@ -3441,9 +3447,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         k_attn_decode<<<c.n_head, hd, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>() + qo,
             ao_.as<float>() + qo, scores_.as<float>(), n_kv, c.n_head_kv, hd, c.n_head / c.n_head_kv, c.attn_scale, o_.n_ctx);
     } else {   // chunks of a multiple of 32 keys, at most 256 of them
-        const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
+        const int CH = gpos_dev_ ? 32 : 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch());
+        const int nch = gpos_dev_ ? gpos_nch_ : (n_kv + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
-#define G9_AS(G) if (kv_type_ == KV_TQ4) k_attn_split_tq4<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
+#define G9_AS(G) if (kv_type_ == KV_TQ4) k_attn_split_tq4<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head, gpos_dev_); \
                  else if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
         static const bool a2_q4 = getenv("G9_ATTN2_Q4") && atoi(getenv("G9_ATTN2_Q4")) != 0;
@@ -4427,6 +4434,129 @@ __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, int
     }
 }
 
+static __device__ __forceinline__ void topk2_ins(float v, int id, float & b1v, int & b1i, float & b2v, int & b2i) {
+    if (v > b1v || (v == b1v && id < b1i)) {
+        b2v = b1v; b2i = b1i;
+        b1v = v;   b1i = id;
+    } else if (v > b2v || (v == b2v && id < b2i)) {
+        b2v = v;   b2i = id;
+    }
+}
+
+// Vectorized float4 top-1 / top-2 pass 1: 256 threads x 16 floats (4 float4 loads) = 4096 floats/block, 1 barrier.
+template <int K>
+__global__ void __launch_bounds__(256) k_topk_k2_p1(const float * __restrict__ x, int64_t xs, int n,
+                                                    float * __restrict__ ov, int * __restrict__ oi, int os) {
+    x += blockIdx.y * xs;
+    ov += (size_t) blockIdx.y * os;
+    oi += (size_t) blockIdx.y * os;
+    const int t = threadIdx.x, lane = t & 63, w = t >> 6;
+    const int base = blockIdx.x * 4096;
+    float b1v = -INFINITY, b2v = -INFINITY;
+    int   b1i = 0x7fffffff, b2i = 0x7fffffff;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i0 = base + p * 1024 + t * 4;
+        if (i0 + 3 < n) {
+            const float4 f = *(const float4 *) (x + i0);
+            if constexpr (K == 1) {
+                if (f.x > b1v || (f.x == b1v && i0     < b1i)) { b1v = f.x; b1i = i0; }
+                if (f.y > b1v || (f.y == b1v && i0 + 1 < b1i)) { b1v = f.y; b1i = i0 + 1; }
+                if (f.z > b1v || (f.z == b1v && i0 + 2 < b1i)) { b1v = f.z; b1i = i0 + 2; }
+                if (f.w > b1v || (f.w == b1v && i0 + 3 < b1i)) { b1v = f.w; b1i = i0 + 3; }
+            } else {
+                topk2_ins(f.x, i0,     b1v, b1i, b2v, b2i);
+                topk2_ins(f.y, i0 + 1, b1v, b1i, b2v, b2i);
+                topk2_ins(f.z, i0 + 2, b1v, b1i, b2v, b2i);
+                topk2_ins(f.w, i0 + 3, b1v, b1i, b2v, b2i);
+            }
+        } else if (i0 < n) {
+            for (int j = 0; j < 4 && i0 + j < n; ++j) {
+                const float v = x[i0 + j];
+                if constexpr (K == 1) {
+                    if (v > b1v || (v == b1v && i0 + j < b1i)) { b1v = v; b1i = i0 + j; }
+                } else {
+                    topk2_ins(v, i0 + j, b1v, b1i, b2v, b2i);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) {
+        const float p1v = __shfl_xor(b1v, o, 64);
+        const int   p1i = __shfl_xor(b1i, o, 64);
+        if constexpr (K == 1) {
+            if (p1v > b1v || (p1v == b1v && p1i < b1i)) { b1v = p1v; b1i = p1i; }
+        } else {
+            const float p2v = __shfl_xor(b2v, o, 64);
+            const int   p2i = __shfl_xor(b2i, o, 64);
+            topk2_ins(p1v, p1i, b1v, b1i, b2v, b2i);
+            topk2_ins(p2v, p2i, b1v, b1i, b2v, b2i);
+        }
+    }
+    __shared__ float sv1[4], sv2[4];
+    __shared__ int   si1[4], si2[4];
+    if (lane == 0) {
+        sv1[w] = b1v; si1[w] = b1i;
+        if constexpr (K == 2) { sv2[w] = b2v; si2[w] = b2i; }
+    }
+    __syncthreads();
+    if (t == 0) {
+        b1v = sv1[0]; b1i = si1[0];
+        if constexpr (K == 2) { b2v = sv2[0]; b2i = si2[0]; }
+#pragma unroll
+        for (int j = 1; j < 4; ++j) {
+            if constexpr (K == 1) {
+                if (sv1[j] > b1v || (sv1[j] == b1v && si1[j] < b1i)) { b1v = sv1[j]; b1i = si1[j]; }
+            } else {
+                topk2_ins(sv1[j], si1[j], b1v, b1i, b2v, b2i);
+                topk2_ins(sv2[j], si2[j], b1v, b1i, b2v, b2i);
+            }
+        }
+        ov[blockIdx.x * K] = b1v; oi[blockIdx.x * K] = b1i;
+        if constexpr (K == 2) { ov[blockIdx.x * K + 1] = b2v; oi[blockIdx.x * K + 1] = b2i; }
+    }
+}
+
+// Single-wave (0 barriers) top-1 / top-2 pass 2 over m block winners.
+template <int K>
+__global__ void __launch_bounds__(64) k_topk_k2_p2(const float * __restrict__ x, const int * __restrict__ xi, int m,
+                                                   float * __restrict__ ov, int * __restrict__ oi) {
+    x  += (size_t) blockIdx.y * m;
+    xi += (size_t) blockIdx.y * m;
+    ov += (size_t) blockIdx.y * K;
+    oi += (size_t) blockIdx.y * K;
+    const int t = threadIdx.x;
+    float b1v = -INFINITY, b2v = -INFINITY;
+    int   b1i = 0x7fffffff, b2i = 0x7fffffff;
+    for (int i = t; i < m; i += 64) {
+        const float v = x[i];
+        const int id = xi[i];
+        if constexpr (K == 1) {
+            if (v > b1v || (v == b1v && id < b1i)) { b1v = v; b1i = id; }
+        } else {
+            topk2_ins(v, id, b1v, b1i, b2v, b2i);
+        }
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) {
+        const float p1v = __shfl_xor(b1v, o, 64);
+        const int   p1i = __shfl_xor(b1i, o, 64);
+        if constexpr (K == 1) {
+            if (p1v > b1v || (p1v == b1v && p1i < b1i)) { b1v = p1v; b1i = p1i; }
+        } else {
+            const float p2v = __shfl_xor(b2v, o, 64);
+            const int   p2i = __shfl_xor(b2i, o, 64);
+            topk2_ins(p1v, p1i, b1v, b1i, b2v, b2i);
+            topk2_ins(p2v, p2i, b1v, b1i, b2v, b2i);
+        }
+    }
+    if (t == 0) {
+        ov[0] = b1v; oi[0] = b1i;
+        if constexpr (K == 2) { ov[1] = b2v; oi[1] = b2i; }
+    }
+}
+
 void Qwen35::topk_to_host(int K, int32_t * ids, float * vals) { topk_rows(logits_.as<float>(), 0, 1, K, ids, vals); }
 
 // row split: two halves' top-K tables (topk_enqueue's layout, rows' own indices) -> the whole rows' (the larger value first, the lower id on ties)
@@ -4465,6 +4595,20 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
     float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
+    static const bool fast_tk = !getenv("G9_TOPK_FAST") || atoi(getenv("G9_TOPK_FAST")) != 0;
+    if (fast_tk && K <= 2 && ((uintptr_t) src & 15) == 0 && (stride & 3) == 0) {
+        if (K == 1) k_topk_k2_p1<1><<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, cv, ci, m);
+        else        k_topk_k2_p1<2><<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, cv, ci, m);
+        float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
+        const bool direct = tk_mapped_ && host == tk_host_;
+        if (direct) { fv = tk_mapped_; fi = (int *) (tk_mapped_ + 512); }
+        if (K == 1) k_topk_k2_p2<1><<<dim3(1, nrows), 64, 0, st_>>>(cv, ci, m, fv, fi);
+        else        k_topk_k2_p2<2><<<dim3(1, nrows), 64, 0, st_>>>(cv, ci, m, fv, fi);
+        if (direct) return;
+        G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
+        return;
+    }
     // all rows in one launch a pass; pass 2 writes after the rows' candidates (rows x K <= 512: the buffers hold 512 a block + 512)
     k_topk<4><<<dim3(nb, nrows), 1024, 0, st_>>>(src, stride, nullptr, n, K, cv, ci, m);
     float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
