@@ -110,6 +110,17 @@ public:
     int topk_try(int rows) const;
     bool pen_ids(const int32_t * next, int n, int max, std::vector<int32_t> & ids) const;
     bool sample_top(const int32_t * ids, const float * vals, int k, const int32_t * xi, const float * xv, int nx, int32_t & tok);
+    // GPU-penalized top-K (and exact top_k==0 / >63 via full-row softmax Z).
+    // topk_gpu_pen(rows, need_z): K to fetch after GPU penalties (1 for greedy, top_k+1 for 1..63, 64 for 0/64+ with top_p or min_p).
+    int topk_gpu_pen(int rows, bool & need_z) const;
+    // Build exact per-row penalty counts across rows 0..nrows-1 assuming drafts[0..nrows-2] are accepted in turn.
+    // Only ids < nv are emitted (eviction still tracks all tokens). False if unique ids exceed max_n.
+    bool pen_table(const int32_t * drafts, int nrows, int max_n, int nv, std::vector<int32_t> & ids, std::vector<int32_t> & cnts) const;
+    // Sample from top-k logits that ALREADY have GPU penalties applied (and optional full-row softmax sum_exp z_full).
+    // Returns false when a boundary tie or wide tail requires full-row fallback (nothing drawn).
+    bool sample_topk_gpu(const int32_t * ids, const float * vals, int k, float z_full, int32_t & tok);
+    bool has_penalties() const { return pen_; }
+    const SamplerParams & params() const { return sp_; }
     int pen_count(int32_t tok) const { const auto it = win_n_.find(tok); return it == win_n_.end() ? 0 : it->second; }   // in the window
     static bool pen_once();   // G9_PEN_ONCE
     void accept(int32_t tok);
@@ -118,6 +129,7 @@ public:
     // same text whether a request runs alone, with others (slots) or with MTP (whose verify keeps a draft only when it
     // is this draw). accept() moves to the next index; begin_reply() starts the count after any prompt accept()s.
     void begin_reply() { pos_ = 0; att_ = 0; }
+    void rewind_att() { if (att_ > 0) --att_; }
     // The template's lazy tool-call grammar (as llama-server): idle until <tool_call> outside the thinking, then only
     // well-formed calls of the request's tools. A picked token is checked with allowed(); a rejected one is picked again
     // over the allowed tokens (topk_allowed on the full logits, then sample_topk). accept() advances the grammar.
@@ -139,9 +151,13 @@ private:
     int32_t think_start_ = -1, think_end_ = -1;
     llama_sampler * chain_ = nullptr;
     std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
+    SamplerParams sp_;
     int n_vocab_;
     int k_need_ = 0;
     int pen_need_ = 0;     // with penalties: how many tokens the rest of the chain needs (0: all of them)
+    int idx_after_pen_ = 0;
+    int idx_after_top_p_ = 0;
+    int chain_len_ = 0;
     bool raise_ = false;   // a penalty can raise a logit
     size_t win_max_ = 0;   // the penalties' window, as the chain's own: its tokens in order, and how often each
     std::deque<int32_t> win_;

@@ -713,14 +713,40 @@ private:
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
     }
     // G9_PEN_MTP (default 1): requests with penalties take MTP drafts, checked by the sampler's own draws (mode 2), and
-    // read the top logits of a row when they are enough (Sampler::sample_top). 0: plain decode on full rows, as before
+    // read the top logits of a row when they are enough. 0: plain decode on full rows, as before
     static bool pen_mtp() { static const bool on = !getenv("G9_PEN_MTP") || atoi(getenv("G9_PEN_MTP")) != 0; return on; }
+    // G9_PEN_GPU (default 1): apply exact llama.cpp penalties on GPU before top-K (+ optional softmax Z for top_k==0/>63)
+    // and restore logits before sync. Eliminates full-row fallbacks for negative penalties, top_k=49..64, top_k=0, and
+    // gives exact global penalized draft argmax & gap. 0: CPU PR #64 path.
+    static bool pen_gpu() { static const bool on = !getenv("G9_PEN_GPU") || atoi(getenv("G9_PEN_GPU")) != 0; return on; }
     // what the sampler reads of rows L[0 .. rows) before it draws: each row's top K (0: the whole row), and the logits its
     // penalties can raise (xi: the window's tokens and the drafts d before the last row)
-    struct Top { int K = 0; std::vector<int32_t> ki, xi; std::vector<float> kv; const float * xv = nullptr; };
+    struct Top { int K = 0; bool gpu_pen = false; std::vector<int32_t> ki, xi; std::vector<float> kv, z; const float * xv = nullptr; };
     Top top_rows(Slot & S, const float * L, int rows, const int32_t * d) {
         Top t;
-        const int V = m_->n_vocab(), K = pen_mtp() ? S.smp->topk_try(rows) : S.smp->topk_needed();
+        const int V = m_->n_vocab();
+        const bool has_pen = S.smp->has_penalties();
+        if (pen_gpu() && ((has_pen && pen_mtp()) || (!has_pen && S.smp->topk_needed() == 0))) {
+            bool need_z = false;
+            const int K = S.smp->topk_gpu_pen(rows, need_z);
+            if (K > 0) {
+                std::vector<int32_t> pids, pcnts;
+                if (S.smp->pen_table(d, rows, Qwen35::GATHER, V, pids, pcnts)) {
+                    t.ki.resize((size_t) rows * K);
+                    t.kv.resize((size_t) rows * K);
+                    if (need_z) t.z.resize((size_t) rows);
+                    const auto & p = S.smp->params();
+                    if (m_->topk_rows_pen(L, V, rows, K, pids.data(), pcnts.data(), (int) pids.size(),
+                                          p.rep_pen, p.freq_pen, p.pres_pen, t.ki.data(), t.kv.data(),
+                                          0, /*restore=*/true, need_z ? t.z.data() : nullptr)) {
+                        t.K = K;
+                        t.gpu_pen = true;
+                        return t;
+                    }
+                }
+            }
+        }
+        const int K = pen_mtp() ? S.smp->topk_try(rows) : S.smp->topk_needed();
         if (!K || !S.smp->pen_ids(d, rows - 1, Qwen35::GATHER, t.xi)) return t;
         t.ki.resize((size_t) rows * K); t.kv.resize((size_t) rows * K);   // before the gather, which reads its ids later
         if (!t.xi.empty() && !(t.xv = m_->gather_rows(L, V, rows, t.xi.data(), (int) t.xi.size()))) return t;
@@ -729,9 +755,29 @@ private:
         return t;
     }
     int32_t draw(Slot & S, const Top & t, int r, const float * row) {   // the sampler's token for row r
-        const size_t K = t.K, n = t.xi.size();
+        const size_t K = t.K;
         int32_t tok;
-        if (K && S.smp->sample_top(&t.ki[r * K], &t.kv[r * K], t.K, t.xi.data(), t.xv + r * n, (int) n, tok)) return tok;
+        if (K && t.gpu_pen) {
+            if (S.smp->sample_topk_gpu(&t.ki[r * K], &t.kv[r * K], t.K, t.z.empty() ? 0.f : t.z[r], tok)) {
+                static const bool chk = getenv("G9_PEN_CHECK") && atoi(getenv("G9_PEN_CHECK")) != 0;
+                if (chk) {
+                    std::vector<float> lg(m_->n_vocab());
+                    m_->row_to_host(row, lg.data());
+                    S.smp->rewind_att();
+                    const int32_t ref = S.smp->sample(lg.data());
+                    if (ref != tok) {
+                        fprintf(stderr, "PEN_CHECK MISMATCH r=%d K=%d tok=%d ref=%d ki[0..3]=%d,%d,%d,%d kv[0..3]=%.6g,%.6g,%.6g,%.6g raw[tok]=%.6g raw[ref]=%.6g cnt[tok]=%d cnt[ref]=%d\n",
+                                r, t.K, tok, ref, t.ki[r*K], t.ki[r*K+1], t.ki[r*K+2], t.ki[r*K+3],
+                                t.kv[r*K], t.kv[r*K+1], t.kv[r*K+2], t.kv[r*K+3],
+                                lg[tok], lg[ref], S.smp->pen_count(tok), S.smp->pen_count(ref));
+                    }
+                }
+                return tok;
+            }
+        } else if (K) {
+            const size_t n = t.xi.size();
+            if (S.smp->sample_top(&t.ki[r * K], &t.kv[r * K], t.K, t.xi.data(), t.xv + r * n, (int) n, tok)) return tok;
+        }
         std::vector<float> lg(m_->n_vocab());
         m_->row_to_host(row, lg.data());
         return S.smp->sample(lg.data());
@@ -1013,10 +1059,23 @@ private:
         static const bool on = !getenv("G9_PEN_DRAFT") || atoi(getenv("G9_PEN_DRAFT")) != 0;
         return on;
     }
-    // the candidates: the head's two best, and the tokens a penalty can raise
+    // GPU exact penalized draft argmax + penalized gap over all nv draft tokens (falls back to PR #64 top-2 if G9_PEN_GPU=0)
     bool pen_draft(const Slot & S, const float * lg, std::vector<int32_t> & d, int k, float gap) {
         const auto & p = S.job->r.sp;
         const int nv = m_->mtp_nlog();
+        if (pen_gpu()) {
+            std::vector<int32_t> pids, pcnts;
+            if (S.smp->pen_table(d.data(), k + 1, Qwen35::GATHER, nv, pids, pcnts)) {
+                const int n_pen = (int) pids.size();
+                int32_t t2[2]; float v2[2];
+                const int K = (nv == 1 || gap <= 0.f) ? 1 : 2;
+                if (m_->topk_rows_pen(lg, 0, 1, K, pids.data(), n_pen ? &pcnts[(size_t) k * n_pen] : nullptr, n_pen,
+                                      p.rep_pen, p.freq_pen, p.pres_pen, t2, v2, nv, /*restore=*/false)) {
+                    d[k] = t2[0];
+                    return gap <= 0.f || (K == 2 && std::isfinite(v2[0]) && std::isfinite(v2[1]) && v2[0] - v2[1] >= gap);
+                }
+            }
+        }
         std::vector<int32_t> id;
         bool bound = S.smp->pen_ids(d.data(), k, Qwen35::GATHER, id);   // every token that can go up is here
         id.erase(std::remove_if(id.begin(), id.end(), [&](int32_t t) { return t >= nv; }), id.end());
@@ -1276,11 +1335,19 @@ private:
             float v[2];
             int32_t t[2];
             m.mtp_vocab = S.ctl.draft_vocab();
-            m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 2, t, v, m.mtp_nlog());
-            d[g][0] = t[0];
-            if (deep && v[0] - v[1] >= gap2) {
-                m.topk_rows(m.mtp(m.mtp_h(), t, 1, m.n_past() + 1, true), 0, 1, 1, &t[1], v, m.mtp_nlog());
-                d[g].push_back(t[1]);
+            const float * lg = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
+            bool ok2 = false;
+            if (pen_drafts(S)) ok2 = pen_draft(S, lg, d[g], 0, deep ? gap2 : 1e9f);
+            else {
+                m.topk_rows(lg, 0, 1, 2, t, v, m.mtp_nlog());
+                d[g][0] = t[0];
+                ok2 = deep && v[0] - v[1] >= gap2;
+            }
+            if (ok2) {
+                const float * lg2 = m.mtp(m.mtp_h(), &d[g][0], 1, m.n_past() + 1, true);
+                d[g].resize(2);
+                if (pen_drafts(S)) pen_draft(S, lg2, d[g], 1, 0.f);
+                else m.topk_rows(lg2, 0, 1, 1, &d[g][1], v, m.mtp_nlog());
             }
         }
         const int C = 1 + (int) std::max(d[0].size(), d[1].size());
@@ -1349,7 +1416,22 @@ private:
                 while (end < count && index[end] == index[end-1]+1 && vocab[index[end]] == vocab[first]) ++end;
                 m.mtp_vocab = vocab[first];
                 const float *lg = m.project_drafts(m.hcat()+first*width, end-j);
-                m.topk_rows(lg, m.mtp_nlog(), end-j, k, ids, scores, m.mtp_nlog());
+                const int nv = m.mtp_nlog();
+                if (pen_gpu()) {
+                    std::vector<int32_t> pids, pcnts;
+                    for (int z = j; z < end; ++z) {
+                        const int i = index[z];
+                        const Slot & s = S_[active[i]];
+                        if (!pen_drafts(s)) continue;
+                        if (s.smp->pen_table(result[i].drafts.data(), d + 1, Qwen35::GATHER, nv, pids, pcnts) && !pids.empty()) {
+                            const int np = (int) pids.size();
+                            const auto & sp = s.job->r.sp;
+                            m.apply_pen_row_async(lg + (size_t) (z - j) * nv, nv, pids.data(), &pcnts[(size_t) d * np], np,
+                                                  sp.rep_pen, sp.freq_pen, sp.pres_pen, z - j);
+                        }
+                    }
+                }
+                m.topk_rows(lg, nv, end-j, k, ids, scores, nv);
                 for (int z=j; z<end; ++z) {
                     const int i=index[z], off=(z-j)*k;
                     Slot &s=S_[active[i]];
@@ -1403,7 +1485,7 @@ private:
             active.size() < 3 || active.size() > VerifyBatch::max_slots) return false;
         for (int s : active) {
             const auto &S = S_[s];
-            if (S.job->r.sp.penalties() || S.job->r.grammar || !S.job->r.imgs.empty() || S.keep_pairs || !S.ctl.mtp_first() ||
+            if ((S.job->r.sp.penalties() && (!pen_mtp() || !pen_gpu())) || S.job->r.grammar || !S.job->r.imgs.empty() || S.keep_pairs || !S.ctl.mtp_first() ||
                 S.pt.empty() || S.cur.size()+1+VerifyBatch::max_drafts >= (size_t)n_ctx_) return false;
         }
         return true;

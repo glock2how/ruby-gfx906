@@ -154,6 +154,17 @@ public:
     // before the next gather_rows. null: not here (row split, more than GATHER ids)
     static constexpr int GATHER = 2048;
     const float * gather_rows(const float * src, int64_t stride, int nrows, const int32_t * ids, int n);
+    // GPU exact penalties + top-K (and optional full-row softmax Z for top_k == 0 / > 63): applies exact llama.cpp
+    // penalties in-place on `src`, runs top-K (and optional sum_exp), restores `src` bit-for-bit before sync when
+    // `restore` is true. False if unsupported (row split, n_pen > GATHER, etc.).
+    bool topk_rows_pen(const float * src, int64_t stride, int nrows, int K,
+                       const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
+                       float rep_pen, float freq_pen, float pres_pen,
+                       int32_t * ids, float * vals, int nv = 0, bool restore = true,
+                       float * z_out = nullptr);
+    // Queue in-place exact GPU penalties on one temporary draft row (slot_idx in 0..NMAX-1, no restore; synchronized by the next topk_rows).
+    bool apply_pen_row_async(const float * row, int nv, const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
+                             float rep_pen, float freq_pen, float pres_pen, int slot_idx);
 
     // ---- batched prefill (ruby): n tokens at n_past .. n_past + n - 1, committed, in chunks of pchunk() tokens
     // (GEMM matmuls). mtp_pairs: also run the MTP head over the (h_{j-1}, x_j) pairs (its KV cache) and leave the
@@ -319,7 +330,7 @@ private:
     hipEvent_t gev_[2] = {nullptr, nullptr};
     int gB_[2] = {0, 0}, gK_[2] = {0, 0}, gq_ = -1;   // gq_: the group being queued (its input rows go through gin_)
     const float * up_rows(const float * rows, int n);   // rows for an upload: gin_[gq_] (pinned) while a group is queued
-    void topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv = 0);
+    const float * topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv = 0);
     // the MTP head's input rows (host) into mtpe_: more than NMAX (a prefill chunk's pairs) through two pinned buffers,
     // each reused once its last upload is done. A pageable copy of MBs holds the host until the stream gets there, and on
     // a layer split the far card would wait for its next chunk meanwhile.
@@ -332,6 +343,7 @@ private:
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
     float * tk_host_ = nullptr;            // pinned: K values then K ids
     float * ga_mapped_ = nullptr, * ga_host_ = nullptr;   // gather_rows: GATHER ids, then NMAX rows of values
+    float * pen_mapped_ = nullptr, * pen_host_ = nullptr; // topk_rows_pen / apply_pen_row_async staging (1 + 2*NMAX)*GATHER + NMAX floats
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)

@@ -273,23 +273,31 @@ std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
     return out;
 }
 
-Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
+Sampler::Sampler(const SamplerParams & p, int n_vocab) : sp_(p), n_vocab_(n_vocab) {
     chain_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    int idx = 0;
     if (p.penalties()) {   // first, so greedy / top-k see the penalised logits; accept() feeds it the reply's tokens
         pen_ = true;
         llama_sampler_chain_add(chain_, llama_sampler_init_penalties(n_vocab, p.pen_window(), p.rep_pen,
                                                                      p.freq_pen, p.pres_pen));
+        ++idx;
     }
+    idx_after_pen_ = idx;
     if (p.temp <= 0.f) {
         llama_sampler_chain_add(chain_, llama_sampler_init_greedy());
+        ++idx;
+        idx_after_top_p_ = idx;
     } else {
-        if (p.top_k > 0) llama_sampler_chain_add(chain_, llama_sampler_init_top_k(p.top_k));
-        if (p.top_p < 1.f) llama_sampler_chain_add(chain_, llama_sampler_init_top_p(p.top_p, 1));
-        if (p.min_p > 0.f) llama_sampler_chain_add(chain_, llama_sampler_init_min_p(p.min_p, 1));
+        if (p.top_k > 0) { llama_sampler_chain_add(chain_, llama_sampler_init_top_k(p.top_k)); ++idx; }
+        if (p.top_p < 1.f) { llama_sampler_chain_add(chain_, llama_sampler_init_top_p(p.top_p, 1)); ++idx; }
+        idx_after_top_p_ = idx;
+        if (p.min_p > 0.f) { llama_sampler_chain_add(chain_, llama_sampler_init_min_p(p.min_p, 1)); ++idx; }
         llama_sampler_chain_add(chain_, llama_sampler_init_temp(p.temp));
+        ++idx;
         ctr_ = true;   // the draw itself: draw_ctr
         seed_ = p.seed == 0xFFFFFFFFu ? ((uint64_t) std::random_device{}() << 32 | std::random_device{}()) : p.seed;
     }
+    chain_len_ = idx;
     cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
     if (pen_ && k_need_ <= 48 && !getenv("G9_NO_TOPK")) pen_need_ = k_need_;   // topk_try / sample_top
@@ -411,6 +419,152 @@ bool Sampler::sample_top(const int32_t * ids, const float * vals, int k, const i
     for (int i = 0; i < pen_need_; ++i) if (!(pen_v_[i] > pen_v_[i + 1])) return false;   // a tie: top_p's cut depends on the order
     tok = sample_topk(top_i_.data(), top_v_.data(), n);
     return true;
+}
+
+int Sampler::topk_gpu_pen(int rows, bool & need_z) const {
+    need_z = false;
+    if (getenv("G9_NO_TOPK")) return 0;
+    const int lim = std::min(64, 512 / std::max(1, rows));
+    if (sp_.temp <= 0.f) return 1;
+    if (sp_.top_k > 0 && sp_.top_k <= 63) {
+        return sp_.top_k + 1 <= lim ? sp_.top_k + 1 : 0;
+    }
+    // top_k == 0 or top_k >= 64: exact top_p (via full-row Z) or min_p cutoff on top-64
+    if (sp_.top_p < 1.f) { need_z = true; return lim >= 2 ? lim : 0; }
+    if (sp_.min_p > 0.f) return lim >= 2 ? lim : 0;
+    return 0;
+}
+
+bool Sampler::pen_table(const int32_t * drafts, int nrows, int max_n, int nv,
+                        std::vector<int32_t> & ids, std::vector<int32_t> & cnts) const {
+    ids.clear();
+    cnts.clear();
+    if (!pen_ || win_max_ == 0 || nrows < 1) return true;
+    const int nlim = nv > 0 && nv < n_vocab_ ? nv : n_vocab_;
+    ids.reserve(win_n_.size() + (size_t) std::max(0, nrows - 1));
+    for (const auto & w : win_n_) if (w.second > 0 && w.first >= 0 && w.first < nlim) ids.push_back(w.first);
+    for (int r = 0; r < nrows - 1; ++r) {
+        const int32_t t = drafts[r];
+        if (t >= 0 && t < nlim) ids.push_back(t);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    const int n = (int) ids.size();
+    if (n > max_n) { ids.clear(); return false; }
+    if (n == 0) return true;
+    cnts.assign((size_t) nrows * n, 0);
+    auto find_idx = [&](int32_t t) -> int {
+        if (t < 0 || t >= nlim) return -1;
+        auto it = std::lower_bound(ids.begin(), ids.end(), t);
+        return (it != ids.end() && *it == t) ? (int) (it - ids.begin()) : -1;
+    };
+    std::vector<int32_t> cur(n, 0);
+    for (int i = 0; i < n; ++i) {
+        auto it = win_n_.find(ids[i]);
+        if (it != win_n_.end()) cur[i] = it->second;
+    }
+    std::copy(cur.begin(), cur.end(), cnts.begin());
+    if (nrows == 1) return true;
+    const int step = pen_once() ? 1 : 2;
+    size_t ev = 0, sim_sz = win_.size();
+    std::vector<int32_t> pushed;
+    pushed.reserve((size_t) (nrows - 1) * step);
+    for (int r = 0; r < nrows - 1; ++r) {
+        const int32_t t_in = drafts[r];
+        const int i_in = find_idx(t_in);
+        for (int s = 0; s < step; ++s) {
+            pushed.push_back(t_in);
+            if (i_in >= 0) ++cur[i_in];
+            ++sim_sz;
+            if (sim_sz > win_max_) {
+                const int32_t t_out = ev < win_.size() ? win_[ev] : pushed[ev - win_.size()];
+                ++ev;
+                --sim_sz;
+                const int i_out = find_idx(t_out);
+                if (i_out >= 0) --cur[i_out];
+            }
+        }
+        std::copy(cur.begin(), cur.end(), cnts.begin() + (size_t) (r + 1) * n);
+    }
+    return true;
+}
+
+bool Sampler::sample_topk_gpu(const int32_t * ids, const float * vals, int k, float z_full, int32_t & tok) {
+    if (k < 1) return false;
+    if (sp_.temp <= 0.f) {
+        if (!std::isfinite(vals[0])) return false;
+        tok = ids[0];
+        return true;
+    }
+    for (int i = 0; i < k; ++i) if (!std::isfinite(vals[i])) return false;
+    auto run_tail = [&](int start, int n_keep) -> int32_t {
+        auto * c = (llama_token_data *) cand_.data();
+        for (int i = 0; i < n_keep; ++i) c[i] = {ids[i], vals[i], 0.f};
+        llama_token_data_array a{c, (size_t) n_keep, -1, true};
+        for (int j = start; j < chain_len_; ++j) llama_sampler_apply(llama_sampler_chain_get(chain_, j), &a);
+        return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
+    };
+    if (sp_.top_k > 0 && sp_.top_k <= 63) {
+        const int tk = sp_.top_k;
+        if (k < tk + 1) return false;
+        if (!(vals[tk - 1] > vals[tk])) return false;   // tie at top_k cutoff
+        if (sp_.top_p < 1.f) {
+            // Only a tie straddling the top_p cutoff can change the kept set (draw_ctr sorts kept tokens deterministically)
+            const float M = vals[0];
+            float sum = 0.f;
+            float ex[64];
+            for (int i = 0; i < tk; ++i) { ex[i] = std::exp(vals[i] - M); sum += ex[i]; }
+            float cum = 0.f;
+            int j_cut = tk - 1;
+            for (int i = 0; i < tk; ++i) {
+                cum += ex[i] / sum;
+                if (cum >= sp_.top_p) { j_cut = i; break; }
+            }
+            if (j_cut < tk - 1 && !(vals[j_cut] > vals[j_cut + 1])) return false;
+        }
+        tok = run_tail(idx_after_pen_, tk);
+        return true;
+    }
+    // top_k == 0 or top_k >= 64
+    if (k < 2) return false;
+    const float M = vals[0];
+    if (sp_.top_p < 1.f) {
+        if (!std::isfinite(z_full) || z_full <= 0.f) return false;
+        double s_k = 0.0;
+        double pref[64];
+        for (int i = 0; i < k; ++i) {
+            s_k += (double) std::exp(vals[i] - M);
+            pref[i] = s_k;
+        }
+        double z_lo, z_hi;
+        if (sp_.top_k == 0) {
+            z_lo = std::max(s_k, (double) z_full * 0.999);
+            z_hi = std::max(s_k, (double) z_full * 1.001);
+        } else {
+            // top_k >= 64: top_k runs before top_p, so Z_{top_k} lies in [s_k, min(z_full, s_k + (top_k - k)*exp(low - M))]
+            z_lo = s_k;
+            const double tail_max = s_k + (double) (sp_.top_k - k) * (double) std::exp(vals[k - 1] - M);
+            z_hi = std::max(s_k, std::min((double) z_full * 1.001, tail_max * 1.001));
+        }
+        int j_lo = k, j_hi = k;
+        const double p_thr = (double) sp_.top_p;
+        for (int i = 0; i < k - 1; ++i) {
+            if (j_lo == k && pref[i] / z_lo >= p_thr) j_lo = i;
+            if (j_hi == k && pref[i] / z_hi >= p_thr) j_hi = i;
+        }
+        if (j_hi >= k - 1 || j_lo != j_hi) return false;
+        // Only a tie straddling the top_p cutoff j_lo vs j_lo+1 can change the kept set
+        if (!(vals[j_lo] > vals[j_lo + 1])) return false;
+        tok = run_tail(idx_after_top_p_, j_lo + 1);
+        return true;
+    }
+    if (sp_.min_p > 0.f) {
+        const float min_logit = M + std::log(sp_.min_p);
+        if (!(vals[k - 1] < min_logit)) return false;
+        tok = run_tail(idx_after_top_p_, k - 1);
+        return true;
+    }
+    return false;
 }
 
 static uint64_t mix64(uint64_t x) {   // splitmix64's finaliser
