@@ -47,6 +47,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "suffix_ctl.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -587,6 +588,7 @@ private:
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
+        mutable SuffixIndex sfx, alt_sfx;         // O(1) incremental suffix indices over cur and job->alt (suffix_ctl.h)
         CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
         std::unique_ptr<Sampler> smp;
         int max_new = 0;
@@ -937,20 +939,44 @@ private:
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
     }
 
-    // the long lookup (LookupCtl) of slot S's tokens then y (nh of them): the match in those tokens, or the one in the
-    // request's numbered lines without their numbers (Job::alt, lookup_strip) when that is longer
-    int lk_find(const Slot & S, int nh, int32_t * out, int nmax, int & c) const {
+    // the long lookup (LookupCtl / SuffixIndex) of slot S's tokens then y (nh of them): O(1) trigram-chained suffix
+    // index by default (G9_SUFFIX=0: legacy linear scan), over S.cur and Job::alt (numbered lines stripped)
+    int lk_find(const Slot & S, int nh, int32_t * out, int nmax, int & c, SuffixIndex::Match * meta = nullptr) const {
+        static const bool use_sfx = !getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0;
         auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
-        const int len = LookupCtl::find(h, nh, out, nmax, c);
+        if (!use_sfx) {
+            const int len = LookupCtl::find(h, nh, out, nmax, c);
+            const std::vector<int32_t> & a = S.job->alt;
+            if (a.empty() || len >= LookupCtl::CAP) return len;
+            int32_t o2[Qwen35::NMAX];
+            int c2 = 0;
+            const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
+            if (l2 <= len) return len;
+            std::copy(o2, o2 + c2, out);
+            c = c2;
+            return l2;
+        }
+        static const int smin = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+        const bool img_stop = lookup_img_stop();
+        S.sfx.sync(S.cur.data(), S.cur.size());
+        SuffixIndex::Match m = S.sfx.find(S.cur.data(), S.cur.size(), h, nh, out, nmax, smin, img_stop, true);
         const std::vector<int32_t> & a = S.job->alt;
-        if (a.empty() || len >= LookupCtl::CAP) return len;
-        int32_t o2[Qwen35::NMAX];
-        int c2 = 0;
-        const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
-        if (l2 <= len) return len;
-        std::copy(o2, o2 + c2, out);
-        c = c2;
-        return l2;
+        if (!a.empty() && m.len < SuffixIndex::CAP) {
+            S.alt_sfx.sync(a.data(), a.size());
+            int32_t o2[Qwen35::NMAX];
+            SuffixIndex::Match m2 = S.alt_sfx.find(a.data(), a.size(), h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), smin, img_stop, false);
+            if (m2.len > m.len || (m2.len == m.len && m2.top_votes > m.top_votes)) {
+                std::copy(o2, o2 + m2.c, out);
+                m = m2;
+            }
+        }
+        if (m.len > 0 && m.len < LookupCtl::MIN) {
+            if (m.hits < 2 || m.top_votes * 4 < m.hits * 3) m = {};
+            else m.c = std::min(m.c, m.len);
+        }
+        c = m.c;
+        if (meta) *meta = m;
+        return m.len;
     }
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
@@ -974,19 +1000,24 @@ private:
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
         // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's NMAX - 1 drafts and kept
-        // all of them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
-        // match): the pairs wait in the slot's rows (hb, as DFlash2 cycles keep them) and the head reads them in one pass
-        // when the run ends (feed_pairs: past 32 pairs on the prefill's GEMMs). Not near the host KV's next copy, or with
-        // hb nearly full. It only picks drafts: the replies are the same.
+        // all of them — or immediately on a high-confidence >=10-token suffix match when G9_SUFFIX_SKIP_MTP=1 — check
+        // the copied drafts directly without running the MTP head; pairs wait in hb and feed_pairs catches the head up.
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
-        if (lk_run_on && lk_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 &&
-            S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1) {
+        static const bool skip_mtp_on = !getenv("G9_SUFFIX_SKIP_MTP") || atoi(getenv("G9_SUFFIX_SKIP_MTP")) != 0;
+        const int nh = (int) S.cur.size() + 1;
+        int lc = 0, pre_len = -1;
+        SuffixIndex::Match sm{};
+        const bool can_skip = lk_on && m.cfg().qwen4 && S.ctl.ngk == 0 &&
+                              S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1;
+        if (can_skip && ((lk_run_on && S.lk_run) || skip_mtp_on)) {
             const auto r0 = clk::now();
-            const int nh = (int) S.cur.size() + 1;
-            int lc = 0;
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
-            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
+            pre_len = lk_find(S, nh, nd.data(), NM - 1, lc, &sm);
+            const bool run_hit = lk_run_on && S.lk_run && pre_len >= LookupCtl::MIN && lc == NM - 1;
+            const bool fast_hit = skip_mtp_on && pre_len >= 10 && lc == NM - 1 && sm.confident() &&
+                                  lkc_.arm[LookupCtl::bucket(pre_len)][1].n >= 2 &&
+                                  lkc_.arm[LookupCtl::bucket(pre_len)][1].rate() > lkc_.arm[LookupCtl::bucket(pre_len)][0].rate();
+            if ((run_hit || fast_hit) && m.n_past() + lc + 1 < n_ctx_) {
                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
                 in[0] = S.y;
@@ -998,7 +1029,7 @@ private:
                 settle(s, d, lc, -1, lc, -1);
                 const int got = (int) (out.accepted - acc0);
                 S.lk_run = got == lc;
-                lkc_.seen(LookupCtl::bucket(len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
+                lkc_.seen(LookupCtl::bucket(pre_len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
                 return;
             }
         }
@@ -1016,13 +1047,12 @@ private:
         };
         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
-        const int nh = (int) S.cur.size() + 1;
         int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), LKMAX);
         const bool dense = !m.cfg().qwen4 && !m.cfg().moe;   // CopyCtl chooses
-        int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
+        int lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
         const auto lt0 = clk::now();
         if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
+            const int len = pre_len >= 0 ? pre_len : lk_find(S, nh, nd.data(), NM - 1, lc);
             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
             if (dense) {
                 S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);

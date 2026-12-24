@@ -11,6 +11,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "suffix_ctl.h"
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
@@ -634,7 +635,12 @@ int main(int argc, char ** argv) {
         ctl.init(mtp_d, mc.qwen.qwen4 && ms.spec, ms.vocab);
         ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
         std::vector<int32_t> hs;   // prompt + output, the pending token last (the lookup's history)
-        if (ctl.ngk > 0) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
+        const bool sfx_on = (!getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0) && ctl.ngk == 0 && mc.qwen.qwen4;
+        const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+        SuffixIndex sfx;
+        LookupCtl lkc;
+        long n_sfx = 0, n_sfx_dr = 0, n_sfx_acc = 0;
+        if (ctl.ngk > 0 || sfx_on) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
         // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
         // draft body, draft lm_head, draft top-k, verify body, verify lm_head, verify top-k, commit + host
         const bool prof = getenv("G9_MTP_PROF") != nullptr;
@@ -662,6 +668,22 @@ int main(int argc, char ** argv) {
             if (m.n_past() + mtp_d + 1 > n_ctx) break;
             const int np = (int) pt.size();
             int ng = ctl.lookup([&](int i) { return hs[i]; }, (int) hs.size(), nd.data(), NL);
+            int sfx_lb = -1, sfx_c = 0;
+            const auto st0 = clk::now();
+            if (sfx_on && ng == 0 && hs.size() > 3) {
+                const size_t cur_n = hs.size() - 1;
+                sfx.sync(hs.data(), cur_n);
+                auto hfn = [&](int i) { return hs[i]; };
+                SuffixIndex::Match sm = sfx.find(hs.data(), cur_n, hfn, (int) hs.size(), nd.data(), NM - 1, sfx_min, lookup_img_stop(), true);
+                if (sm.len > 0 && sm.len < LookupCtl::MIN) {
+                    if (sm.hits < 2 || sm.top_votes * 4 < sm.hits * 3) sm = {};
+                    else sm.c = std::min(sm.c, sm.len);
+                }
+                if (sm.len > 0 && sm.c > 0 && m.n_past() + sm.c + 1 <= n_ctx) {
+                    sfx_lb = LookupCtl::bucket(sm.len);
+                    sfx_c = sm.c;
+                }
+            }
             if (ng > 0 && m.n_past() + ng + 1 > n_ctx) ng = 0;
             const bool d0 = ng == 0 || ctl.mtp_first();   // the MTP head drafts token 0 (else it only takes the pairs)
             m.mtp_vocab = ctl.draft_vocab();
@@ -672,6 +694,9 @@ int main(int argc, char ** argv) {
             pend(0);
             const int32_t md0 = d0 ? d[0] : -1;
             ng = ctl.take(ng, nd.data(), md0);
+            bool took_sfx = false;
+            if (ng == 0 && sfx_lb >= 0 && nd[0] == md0 && lkc.pick(sfx_lb)) { ng = sfx_c; took_sfx = true; }
+            else if (sfx_lb >= 0 && nd[0] != md0) sfx_lb = -1;
             if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
             int dd = ng > 0 ? ng : 1;   // drafts this cycle
             for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more; ++k) {
@@ -692,12 +717,16 @@ int main(int argc, char ** argv) {
             int a = 0;
             while (a < dd && d[a] == ys[a]) ++a;
             m.commit(a + 1);
-            ctl.seen(md0, md0 >= 0 && md0 == ys[0], ng, a);
+            ctl.seen(md0, md0 >= 0 && md0 == ys[0], took_sfx ? 0 : ng, a);
+            if (sfx_lb >= 0) {
+                lkc.seen(sfx_lb, took_sfx, a + 1, std::chrono::duration<double, std::milli>(clk::now() - st0).count());
+                if (took_sfx) { ++n_sfx; n_sfx_dr += ng; n_sfx_acc += a; }
+            }
             ++cycles; acc_tot += a; ++hist[std::min(a, NM - 1)];
             for (int k = 0; k < a && !done; ++k) emit(d[k]);
             y = ys[a];
             if (!done) emit(y);
-            if (ctl.ngk > 0) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
+            if (ctl.ngk > 0 || sfx_on) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
             for (int k = 0; k < a; ++k) ctl.tok(d[k]);
             ctl.tok(y);
             ph = m.h_n(0);
@@ -714,6 +743,9 @@ int main(int argc, char ** argv) {
         if (ctl.adapt || ctl.ngk > 0)
             fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d), draft vocab %d in %ld; lookup (k >= %d) %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
                     ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.vfix > 0 ? ctl.vfix : ctl.vcut, ctl.n_vcut, ctl.ngk, ctl.n_ng, ctl.n_ng_dr, ctl.n_ng_acc, 100.0 * ctl.n_ng_acc / std::max(1L, ctl.n_ng_dr));
+        if (n_sfx > 0)
+            fprintf(stderr, "suffix (min %d): %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
+                    sfx_min, n_sfx, n_sfx_dr, n_sfx_acc, 100.0 * n_sfx_acc / std::max(1L, n_sfx_dr));
         if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
         if (prof) {
             const char * nm[7] = {"draft body", "draft lm_head", "draft top-k", "verify body", "verify lm_head", "verify top-k", "commit + host"};
