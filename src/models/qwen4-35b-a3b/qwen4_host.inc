@@ -1002,11 +1002,12 @@ bool Qwen35::q4_moe(int il, int nt) {
     static const int gug_env = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : -1;
     const int gug = gug_env >= 0 ? gug_env : ((tg == GGML_TYPE_IQ4_XS && s8 && nt <= 5) ? nt : 2);
     static const int gmin_env = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : -1;
-    // IQ4_XS + Q8_0 shared expert: LUT-hoisted spill-free k_q4_gu_g<IQ4_XS, Q8_0, 5> deduplicates routed experts + shared expert.
-    const int gmin = gmin_env >= 0 ? gmin_env : ((tg == GGML_TYPE_IQ4_XS && s8) ? 2 : 8);
-    // G9_DOWN_G (default 1): deduplicated + LUT-hoisted IQ4_XS down + single-read Q8_0 shared expert for nt=2..5.
+    // IQ4_XS + Q8_0 shared expert: LUT-hoisted spill-free k_q4_gu_g<IQ4_XS, Q8_0, 5> wins from nt=4 (nt=2..3 keep R9).
+    const int gmin = gmin_env >= 0 ? gmin_env : ((tg == GGML_TYPE_IQ4_XS && s8) ? 4 : 8);
+    // G9_DOWN_G (default 1) + G9_DOWN_GMIN (default 4): deduplicated + LUT-hoisted IQ4_XS down + single-read Q8_0 shared expert.
     static const bool down_g_on = !getenv("G9_DOWN_G") || atoi(getenv("G9_DOWN_G")) != 0;
-    const bool down_g = down_g_on && td == GGML_TYPE_IQ4_XS && s8 && !e8 && nt >= 2 && nt <= 5 && il < c.n_layer &&
+    static const int down_gmin = getenv("G9_DOWN_GMIN") ? atoi(getenv("G9_DOWN_GMIN")) : 4;
+    const bool down_g = down_g_on && td == GGML_TYPE_IQ4_XS && s8 && !e8 && nt >= std::max(2, down_gmin) && nt <= 5 && il < c.n_layer &&
                         !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
     // G9_R3_MOE: 1 both, 2 paired GU only, 3 tiled down only. Keep explicit
     // grouped GU choices. The Q8_0 draft layer is excluded.
