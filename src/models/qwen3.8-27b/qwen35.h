@@ -14,6 +14,7 @@
 #include <vector>
 #include "config.h"
 #include "gguf_file.h"
+#include "ple_io.h"
 #include "model.h"
 #include "ckpt.h"
 #include "verify_batch.h"
@@ -172,6 +173,7 @@ public:
     void take_back(int s, Qwen35 & r);
     size_t reader_bytes() const { return scratch_b_ + ((size_t) 128 << 20); }   // what a reader allocates (measured, Qwen4 after full chunks: 1.25 GB, scratch_b_ 1.1 to 1.2)
     void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
+    void ple_prefetch_tok(int32_t tok);    // async NVMe O_DIRECT hint for the next step's first token (overlaps MTP draft)
     bool hop_yield = false;                // layer split (g9-server G9_SPLIT_HOP): the in-chunk yield at the hand-off (pf_yield)
     bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
     // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
@@ -436,10 +438,26 @@ private:
     const DevMat * q4_qkvz_mat(int il);                          // its checks + tune entry: the merged qkv+z matrix, or null
     void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
-    struct PleAhead { std::thread t; std::atomic<int> at{0}; std::atomic<bool> stop{false}; std::vector<int64_t> all; ~PleAhead() { stop = true; if (t.joinable()) t.join(); } };
-    bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread asks for the pages of the whole prompt's rows; false: off
-    const PleAhead * pla_ = nullptr;                             // the running prefill call's (calls nest: a prompt read between two chunks of another)
+    struct PleAhead {
+        std::thread t;
+        std::atomic<int> at{0};
+        std::atomic<int> consumed{0};
+        std::atomic<bool> stop{false};
+        std::vector<int64_t> all;
+        std::vector<uint8_t> ring;
+        int ring_cap = 0;
+        size_t tok_bytes = 0;
+        bool direct = false;
+        ~PleAhead() { stop = true; if (t.joinable()) t.join(); }
+    };
+    bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread reads/asks for the whole prompt's rows; false: off
+    PleAhead * pla_ = nullptr;                                   // the running prefill call's (calls nest: a prompt read between two chunks of another)
     int pla_need_ = 0;                                           // the pending chunk's end in it: ple_gather waits for that
+    int pla_start_ = 0;                                          // the pending chunk's start in it (for direct ring)
+    std::shared_ptr<PleDirect> ple_io_;                          // G9_PLE_IO=direct: O_DIRECT + io_uring + shared hot RAM cache
+    std::unique_ptr<PleDirect::IoCtx> ple_ctx_;                  // per-instance async io_uring/pread context
+    bool ple_inflight_ = false;                                  // submit_rows() issued in ple_prep(), awaited in ple_gather()
+    bool ple_hint_inflight_ = false;                             // submit_rows() issued in ple_prefetch_tok(), drained in ple_prep()
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns

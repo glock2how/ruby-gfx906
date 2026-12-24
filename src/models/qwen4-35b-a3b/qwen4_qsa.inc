@@ -97,6 +97,44 @@ __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi
     }
 }
 
+// Coalesced QSA block scoring for decode / MTP verify (ng = 1..5): 16 threads per pooled block j
+// (each reads one contiguous uint4 = 8 halfs = 16 B -> 1024 B contiguous per Wave64, ~22 VGPRs).
+// G9_QSA_SC_C (default 1): 0 falls back to k_qsa_score.
+template <int NH, int NT_MAX>
+__global__ void __launch_bounds__(256) k_qsa_score_c(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
+                                                     int64_t ldsc, int nq, int t0, int P, float scale) {
+    constexpr int DI = 128;
+    __shared__ float qs[NT_MAX][NH * DI];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < nq * NH * DI; i += 256) qs[i / (NH * DI)][i % (NH * DI)] = qi[i];
+    __syncthreads();
+    const int sub = tid & 15, blk = tid >> 4;
+    const int j = blockIdx.x * 16 + blk;
+    if (j >= (t0 + nq) / P) return;   // uniform across the 16-lane subgroup
+    const uint4 kw = ((const uint4 *) (ip + (int64_t) j * DI))[sub];
+    const __half2 * h2 = (const __half2 *) &kw;
+    float2 f[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) f[e] = __half22float2(h2[e]);
+    for (int q = 0; q < nq; ++q) {
+        if (j >= (t0 + q + 1) / P) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            const float * qh = qs[q] + h * DI + 8 * sub;
+            float d0 = qh[0] * f[0].x + qh[2] * f[1].x + qh[4] * f[2].x + qh[6] * f[3].x;
+            float d1 = qh[1] * f[0].y + qh[3] * f[1].y + qh[5] * f[2].y + qh[7] * f[3].y;
+            float d = d0 + d1;
+            d += __shfl_xor(d, 1, 16);
+            d += __shfl_xor(d, 2, 16);
+            d += __shfl_xor(d, 4, 16);
+            d += __shfl_xor(d, 8, 16);
+            s += fmaxf(d, 0.0f);
+        }
+        if (sub == 0) sc[(int64_t) q * ldsc + j] = s * scale;
+    }
+}
+
 // exclusive prefix count of f over the block (1024 threads, 16 waves); *tot: the block's count. wsum: 16 ints of LDS.
 __device__ __forceinline__ int qsa_scan(bool f, int * wsum, int * tot) {
     const int t = threadIdx.x, lane = t & 63, w = t >> 6;
@@ -837,8 +875,12 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
     for (int g0 = a0; g0 < a0 + na; g0 += QG) {
         const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
         static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
+        static const bool sgc = !getenv("G9_QSA_SC_C") || atoi(getenv("G9_QSA_SC_C")) != 0;   // 0: legacy k_qsa_score for decode
         if (sg && ng >= 8)
             k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+        else if (sgc && ng >= 1 && ng <= 5 && nbm >= 256)
+            k_qsa_score_c<4, 5><<<dim3((nbm + 15) / 16, 1), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                 ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
         else
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,

@@ -2614,7 +2614,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         fprintf(stderr, "g9: layer split: layers 0-%d on card %d, %d-%d and the head on card %d\n", k - 1, a, k, c.n_layer - 1, b);
     }
     if (o.reader) st_ = stream_own_queue(0);
-    else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    else {
+        static const bool hi_prio = !getenv("G9_HIP_PRIO") || atoi(getenv("G9_HIP_PRIO")) != 0;
+        int lo = 0, hi = 0;
+        if (hi_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && hi != lo) {
+            G9_CK(hipStreamCreateWithPriority(&st_, hipStreamNonBlocking, hi));
+        } else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    }
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
@@ -2742,8 +2748,18 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         if (pemb_t_ && (pemb_t_->ne[0] != c.ple_dim || !ggml_get_type_traits(pemb_t_->type)->to_float))
             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
         if (pemb_t_) check_ple_table(c, *pemb_t_, pf_ ? pf_->path() : f.path());   // every row the heads read is in it
-        if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
-        if (pemb_t_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
+        if (pemb_t_ && o.share && o.share->ple_io_) {
+            ple_io_ = o.share->ple_io_;
+            ple_ctx_ = std::make_unique<PleDirect::IoCtx>(*ple_io_, 256);
+        } else if (pemb_t_ && PleDirect::requested()) {
+            const GGUFFile & pff = pf_ ? *pf_ : f;
+            ple_io_ = std::make_shared<PleDirect>(pff.file_path(*pemb_t_), pemb_t_->offset, pemb_t_->nbytes,
+                                                  ggml_row_size(pemb_t_->type, c.ple_dim), pff.data(*pemb_t_));
+            if (ple_io_->ok()) ple_ctx_ = std::make_unique<PleDirect::IoCtx>(*ple_io_, 256);
+            else ple_io_.reset();
+        }
+        if (pemb_t_ && !ple_io_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
+        if (pemb_t_ && !ple_io_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
             const auto t0 = std::chrono::steady_clock::now();
             const uintptr_t a = (uintptr_t) (pf_ ? *pf_ : f).data(*pemb_t_), a0 = a & ~(uintptr_t) 4095;
             const bool ok = mlock((const void *) a0, a + pemb_t_->nbytes - a0) == 0;

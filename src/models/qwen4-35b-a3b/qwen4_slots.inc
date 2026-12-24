@@ -293,7 +293,8 @@ __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg
         const int * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
         size_t srg_bytes, int F, block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq, int nt, int sh) {
     constexpr int NB = Q4_E / 32;   // q8_1 blocks of one token's input
-    __shared__ int yi[NTM * NB * 9], ysum[NTM * NB], ys16[NTM * NB * 2];
+    constexpr bool need_sum = (TG != GGML_TYPE_IQ4_XS) || (TS != GGML_TYPE_Q8_0);
+    __shared__ int yi[NTM * NB * 9], ysum[need_sum ? NTM * NB : 1], ys16[need_sum ? NTM * NB * 2 : 1];
     __shared__ float rg[8][64], ru[8][64];
     __shared__ int lst[NTM], nl;
     const int z = blockIdx.y, tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
@@ -316,16 +317,18 @@ __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg
             yi[i] = s[(int64_t) t * NB * 9 + r];
         }
         __syncthreads();
-        for (int b = tid; b < n * NB; b += blockDim.x) {
-            int lo = 0, hi = 0;
+        if constexpr (need_sum) {
+            for (int b = tid; b < n * NB; b += blockDim.x) {
+                int lo = 0, hi = 0;
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                lo = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 1 + k], lo, false);
-                hi = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 5 + k], hi, false);
+                for (int k = 0; k < 4; ++k) {
+                    lo = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 1 + k], lo, false);
+                    hi = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 5 + k], hi, false);
+                }
+                ysum[b] = lo + hi; ys16[2 * b] = lo; ys16[2 * b + 1] = hi;
             }
-            ysum[b] = lo + hi; ys16[2 * b] = lo; ys16[2 * b + 1] = hi;
+            __syncthreads();
         }
-        __syncthreads();
     }
     float ag[NTM], au[NTM];
 #pragma unroll
@@ -408,7 +411,10 @@ static void q4_gu_g(ggml_type tg, ggml_type ts, const uint8_t * Wg, const uint8_
                     int nt, int sh, hipStream_t st) {
     const dim3 g(F / 64, nz + nt);
 #define Q4_GUG(TG_, TS_) k_q4_gu_g<TG_, TS_, 8><<<g, 512, 0, st>>>(Wg, Wu, mat_bytes, rg_bytes, ids, nz, K, y, Sg, Su, srg_bytes, F, hq, shq, nt, sh)
-    if (tg == GGML_TYPE_IQ4_XS) Q4_GUG(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0);
+    if (tg == GGML_TYPE_IQ4_XS) {
+        if (nt <= 5) k_q4_gu_g<GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, 5><<<g, 512, 0, st>>>(Wg, Wu, mat_bytes, rg_bytes, ids, nz, K, y, Sg, Su, srg_bytes, F, hq, shq, nt, sh);
+        else Q4_GUG(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0);
+    }
     else if (tg == GGML_TYPE_Q3_K) Q4_GUG(GGML_TYPE_Q3_K, GGML_TYPE_Q8_0);
     else if (tg == GGML_TYPE_Q2_K) Q4_GUG(GGML_TYPE_Q2_K, GGML_TYPE_Q8_0);
     else if (tg == GGML_TYPE_Q4_K) {

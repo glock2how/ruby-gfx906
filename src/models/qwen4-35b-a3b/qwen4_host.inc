@@ -63,12 +63,17 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : 3;   // most columns it takes: from 4 (two cards) or 5 the launches below are faster
+            static const int r6_max = getenv("G9_R6_MAXNT") ? std::max(1, std::min(5, atoi(getenv("G9_R6_MAXNT")))) : 5;
+            if (r6 && nt <= r6_max && inject && !card_shared && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == 5) {
+                q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+                hinj_p_ ^= 1;
+                q8_src_ = xn_.as<float>();
+                return;
+            }
             if (nt <= fn && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
-                if (r6 && !comm_ && !rs_ && !o_.reader && nt <= 3)
-                    q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
-                else if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
+                if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
                                    (block_q8_1 *) q8b_.p, xo, qo, st_))
                     switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
 #undef Q4_FN
@@ -224,6 +229,19 @@ static void q4_ple_want(const QwenConfig & c, const TensorInfo & t, const uint8_
     }
 }
 
+void Qwen35::ple_prefetch_tok(int32_t tok) {
+    if (!ple_io_ || !ple_ctx_ || !pemb_t_ || c_.ple_layer < 0 || ple_inflight_) return;
+    if (ple_hint_inflight_) { (void) ple_ctx_->wait_rows(); ple_hint_inflight_ = false; }
+    const QwenConfig & c = c_;
+    const int NP = c.ple_ngram - 1, nh = NP * c.ple_heads_per;
+    int64_t win[8], rows[64];
+    for (int j = 0; j < NP; ++j) win[j] = ptok_[j];
+    win[NP] = tok >= 0 ? tok : c.ple_img;
+    q4_ple_rows(c, win, 0, rows);
+    ple_ctx_->submit_rows(rows, nh);
+    ple_hint_inflight_ = true;
+}
+
 void Qwen35::ple_prep(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int NP = c.ple_ngram - 1;
@@ -231,7 +249,22 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
     for (int j = 0; j < NP; ++j) ple_all_[j] = ptok_[j];
     for (int i = 0; i < n; ++i) ple_all_[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
     ple_n_ = n;
-    if (pla_need_) return;   // a prefill chunk: ple_ahead's thread asks
+    ple_inflight_ = false;
+    if (ple_hint_inflight_ && ple_ctx_) {
+        (void) ple_ctx_->wait_rows();   // harvest prior async hint into hot RAM cache
+        ple_hint_inflight_ = false;
+    }
+    if (pla_need_) return;   // a prefill chunk: ple_ahead's thread reads/asks ahead
+    if (ple_io_ && ple_ctx_ && pemb_t_ && n <= 64) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int nh = NP * c.ple_heads_per;
+        int64_t rows[64 * 16];
+        for (int i = 0; i < n; ++i) q4_ple_rows(c, ple_all_.data(), i, rows + (size_t) i * nh);
+        ple_ctx_->submit_rows(rows, n * nh);
+        ple_inflight_ = true;
+        q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        return;
+    }
     if (q4_ple_pf() && pemb_t_ && n <= 64) {
         const auto t0 = std::chrono::steady_clock::now();
         q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, n);
@@ -239,8 +272,8 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
     }
 }
 
-// G9_PLE_AHEAD (default 1): a prompt's table rows are asked for in one go by a host thread as its reading starts. Cold rows
-// (measured, a QLC NVMe, 16 rows a token): 11 ms a token as page faults, 0.1 ms asked for ahead.
+// G9_PLE_AHEAD (default 1): a prompt's table rows are read / asked for in one go by a host thread as its reading starts.
+// With G9_PLE_IO=direct: streams O_DIRECT via io_uring into a small ring buffer (zero page-cache bloat).
 bool Qwen35::ple_ahead(const int32_t * toks, int n, PleAhead & ah) {
     static const bool on = q4_ple_pf() && (!getenv("G9_PLE_AHEAD") || atoi(getenv("G9_PLE_AHEAD")) != 0);
     if (!on || !pemb_t_ || c_.ple_layer < 0) return false;
@@ -249,6 +282,40 @@ bool Qwen35::ple_ahead(const int32_t * toks, int n, PleAhead & ah) {
     a->all.resize((size_t) NP + n);
     for (int j = 0; j < NP; ++j) a->all[j] = ptok_[j];
     for (int i = 0; i < n; ++i) a->all[NP + i] = toks[i] >= 0 ? toks[i] : c_.ple_img;
+    if (ple_io_) {
+        const int nh = NP * c_.ple_heads_per;
+        const size_t rb = ggml_row_size(pemb_t_->type, c_.ple_dim);
+        a->direct = true;
+        a->tok_bytes = (size_t) nh * rb;
+        a->ring_cap = std::max(4096, 2 * std::max(1, pm_));
+        a->ring.resize((size_t) a->ring_cap * a->tok_bytes);
+        a->at.store(0, std::memory_order_relaxed);
+        a->consumed.store(0, std::memory_order_relaxed);
+        std::shared_ptr<PleDirect> pio = ple_io_;
+        a->t = std::thread([this, a, n, nh, rb, pio] {
+            PleDirect::IoCtx ctx(*pio, 256);
+            constexpr int STEP = 64;
+            std::vector<int64_t> rows((size_t) STEP * nh);
+            std::vector<uint8_t> tmp((size_t) STEP * nh * rb);
+            for (int i = 0; i < n && !a->stop.load(std::memory_order_relaxed);) {
+                const int e = std::min(n, i + STEP);
+                const int cnt = e - i;
+                while (e - a->consumed.load(std::memory_order_acquire) > a->ring_cap) {
+                    if (a->stop.load(std::memory_order_relaxed)) return;
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+                for (int k = 0; k < cnt; ++k) q4_ple_rows(c_, a->all.data(), i + k, rows.data() + (size_t) k * nh);
+                ctx.read_batch_into(rows.data(), cnt * nh, tmp.data());
+                for (int k = 0; k < cnt; ++k) {
+                    const size_t slot = (size_t) ((i + k) % a->ring_cap);
+                    memcpy(a->ring.data() + slot * a->tok_bytes, tmp.data() + (size_t) k * a->tok_bytes, a->tok_bytes);
+                }
+                a->at.store(e, std::memory_order_release);
+                i = e;
+            }
+        });
+        return true;
+    }
     const uint8_t * base = (pf_ ? *pf_ : f_).data(*pemb_t_);
     a->t = std::thread([this, a, n, base] {
         for (int i = 0; i < n && !a->stop; i += 32) {
@@ -268,27 +335,70 @@ void Qwen35::ple_gather() {
     const uint8_t * base = pf.data(*pemb_t_);
     const size_t rb = ggml_row_size(pemb_t_->type, PD);
     const auto * tr = ggml_get_type_traits(pemb_t_->type);
-    int64_t rows[64];
-    const int NP = c.ple_ngram - 1;
-    if (pla_need_) while (pla_->at < pla_need_) std::this_thread::sleep_for(std::chrono::microseconds(50));
-    for (int i = 0; i < n; ++i) {   // decode_batch (ple_B_): column i's own window
-        if (ple_B_) q4_ple_rows(c, ple_bat_.data() + (size_t) i * (NP + 1), 0, rows);
-        else q4_ple_rows(c, ple_all_.data(), i, rows);
-        for (int h = 0; h < nh; ++h) {
-            float * dst = prow_.data() + (size_t) i * E + (size_t) h * PD;
-            const uint8_t * src = base + (size_t) rows[h] * rb;
-            if (pemb_t_->type == GGML_TYPE_F32) memcpy(dst, src, (size_t) PD * 4);
-            else tr->to_float(src, dst, PD);
+    float * pin = q4_stage(1, n);
+    float * out_buf = pin ? pin : prow_.data();
+
+    if (ple_io_ && pla_need_ && pla_ && pla_->direct) {
+        while (pla_->at.load(std::memory_order_acquire) < pla_need_)
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        const int cap = pla_->ring_cap;
+        const size_t tb = pla_->tok_bytes;
+        for (int i = 0; i < n; ++i) {
+            const uint8_t * tsrc = pla_->ring.data() + (size_t) ((pla_start_ + i) % cap) * tb;
+            for (int h = 0; h < nh; ++h) {
+                float * dst = out_buf + (size_t) i * E + (size_t) h * PD;
+                const uint8_t * src = tsrc + (size_t) h * rb;
+                if (pemb_t_->type == GGML_TYPE_F32) memcpy(dst, src, (size_t) PD * 4);
+                else tr->to_float(src, dst, PD);
+            }
+        }
+        pla_->consumed.store(pla_need_, std::memory_order_release);
+    } else if (ple_io_ && ple_ctx_) {
+        const uint8_t * raw = nullptr;
+        std::vector<uint8_t> tmp;
+        if (ple_inflight_) {
+            raw = ple_ctx_->wait_rows();
+            ple_inflight_ = false;
+        } else {
+            const int NP = c.ple_ngram - 1;
+            std::vector<int64_t> rows((size_t) n * nh);
+            for (int i = 0; i < n; ++i) {
+                if (ple_B_) q4_ple_rows(c, ple_bat_.data() + (size_t) i * (NP + 1), 0, rows.data() + (size_t) i * nh);
+                else q4_ple_rows(c, ple_all_.data(), i, rows.data() + (size_t) i * nh);
+            }
+            tmp.resize((size_t) n * nh * rb);
+            ple_ctx_->read_batch_into(rows.data(), n * nh, tmp.data());
+            raw = tmp.data();
+        }
+        for (int i = 0; i < n; ++i) {
+            for (int h = 0; h < nh; ++h) {
+                float * dst = out_buf + (size_t) i * E + (size_t) h * PD;
+                const uint8_t * src = raw + ((size_t) i * nh + (size_t) h) * rb;
+                if (pemb_t_->type == GGML_TYPE_F32) memcpy(dst, src, (size_t) PD * 4);
+                else tr->to_float(src, dst, PD);
+            }
+        }
+    } else {
+        int64_t rows[64];
+        const int NP = c.ple_ngram - 1;
+        if (pla_need_) while (pla_->at < pla_need_) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        for (int i = 0; i < n; ++i) {   // decode_batch (ple_B_): column i's own window
+            if (ple_B_) q4_ple_rows(c, ple_bat_.data() + (size_t) i * (NP + 1), 0, rows);
+            else q4_ple_rows(c, ple_all_.data(), i, rows);
+            for (int h = 0; h < nh; ++h) {
+                if (h + 4 < nh) __builtin_prefetch(base + (size_t) rows[h + 4] * rb, 0, 1);
+                float * dst = out_buf + (size_t) i * E + (size_t) h * PD;
+                const uint8_t * src = base + (size_t) rows[h] * rb;
+                if (pemb_t_->type == GGML_TYPE_F32) memcpy(dst, src, (size_t) PD * 4);
+                else tr->to_float(src, dst, PD);
+            }
         }
     }
-    // TODO(perf): random 72-byte reads from an 11.5 GB mmap; upstream prefetches the rows (llama_prefetch_rows)
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     q4_table_us += (int64_t) (ms * 1e3);
     q4_ht.ms += ms; q4_ht.mx = std::max(q4_ht.mx, ms); ++q4_ht.calls; q4_ht.toks += n;
     ple_n_ = 0; ple_B_ = 0;
-    float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
     if (pin) {
-        memcpy(pin, prow_.data(), (size_t) n * E * 4);
         G9_CK(hipMemcpyAsync(pemb_.p, pin, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
         G9_CK(hipEventRecord(pin_ev_, st_));
     } else G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
@@ -522,7 +632,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         gemm_->begin();
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         q4_embed(hrow_.data(), P);
-        if (ask) { pla_ = &ahead; pla_need_ = s + P; }
+        if (ask) { pla_ = &ahead; pla_start_ = s; pla_need_ = s + P; }
         if (c.ple_layer >= 0) ple_prep(toks + s, P);
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
@@ -729,9 +839,9 @@ bool Qwen35::q4_moe(int il, int nt) {
     // G9_R3_MOE: 1 both, 2 paired GU only, 3 tiled down only. Keep explicit
     // grouped GU choices. The Q8_0 draft layer is excluded.
     static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;
-    const bool small = r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 &&
+    const bool small = r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 8 && il < c.n_layer && s8 && !e8 &&
                        !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
-    const bool pair_gu = small && r3 != 3 && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K || tg == GGML_TYPE_IQ4_XS) &&
+    const bool pair_gu = small && r3 != 3 && nt <= 5 && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K || tg == GGML_TYPE_IQ4_XS) &&
                          !(gug > 0 && nt >= std::max(2, gmin));
     const bool tile_dn = small && r3 != 2;
     if (pair_gu || tile_dn) {
@@ -740,7 +850,7 @@ bool Qwen35::q4_moe(int il, int nt) {
         (void) logged;
     }
     static const bool r9 = getenv("G9_R9_VER") && atoi(getenv("G9_R9_VER")) == 1;
-    if (r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
+    if (r9 && nt >= 2 && nt <= 8 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
             !o_.reader && !g_q4_slots && q4_cols() && !pair_gu && !(gug > 0 && nt >= std::max(2, gmin)))
         q4_r9_gu(nt, Wg, Wu, ids, y8, Sg, Su, hq, shq, st_);
     else if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)

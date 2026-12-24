@@ -1117,6 +1117,7 @@ private:
         }
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
+        m.ple_prefetch_tok(S.y);   // async NVMe O_DIRECT hint for S.y while GPU runs MTP draft
         m.mtp_vocab = ctl.draft_vocab();
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
         bool more = d0 ? draft(lgd, 0) : false;
@@ -1154,6 +1155,7 @@ private:
         own(S);
         m.use_slot(s);
         const auto t0 = clk::now();
+        m.ple_prefetch_tok(S.y);   // async NVMe O_DIRECT hint for S.y while GPU runs DFlash2 draft
         std::vector<int32_t> d(P + 1), nd(P + 1), in(P + 2);
         float conf[P];
         m.dfl_draft(&s, &S.y, 1, d.data(), conf, S.ctl.draft_vocab());

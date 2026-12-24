@@ -74,8 +74,16 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
             for (int j = 0; j < NP; ++j) w[j] = j + i < NP ? ptok_[j + i] : toks[b - NP + j];
             w[NP] = toks[b] >= 0 ? toks[b] : c.ple_img;
         }
-        ple_B_ = B; ple_n_ = B;
-        if (q4_ple_pf() && pemb_t_) {   // as ple_prep: ask for the table pages now, the gather runs at the PLE layer
+        ple_B_ = B; ple_n_ = B; ple_inflight_ = false;
+        if (ple_hint_inflight_ && ple_ctx_) { (void) ple_ctx_->wait_rows(); ple_hint_inflight_ = false; }
+        if (ple_io_ && ple_ctx_ && pemb_t_) {
+            const int nh = NP * c.ple_heads_per;
+            std::vector<int64_t> rows((size_t) B * nh);
+            for (int b = 0; b < B; ++b)
+                q4_ple_rows(c, ple_bat_.data() + (size_t) b * (NP + 1), 0, rows.data() + (size_t) b * nh);
+            ple_ctx_->submit_rows(rows.data(), B * nh);
+            ple_inflight_ = true;
+        } else if (q4_ple_pf() && pemb_t_) {   // as ple_prep: ask for the table pages now, the gather runs at the PLE layer
             const GGUFFile & pf = pf_ ? *pf_ : f_;
             const uint8_t * base = pf.data(*pemb_t_);
             const size_t rb = ggml_row_size(pemb_t_->type, c.ple_dim), pg = 4096;
