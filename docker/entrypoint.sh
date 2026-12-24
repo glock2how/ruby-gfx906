@@ -13,6 +13,7 @@
 #   CHAT_TEMPLATE_FILE   path to a Jinja chat template file (in /models or a full path)
 #   CHAT_TEMPLATE        chat template override: file path, inline Jinja, or llama.cpp built-in name
 #   CHAT_TEMPLATE_KWARGS default JSON object passed to chat_template_kwargs (e.g. '{"terse":false}')
+#   LORA     comma-separated LoRA adapter path(s) (PEFT dir / .safetensors / .gguf, optional :scale; relative to /models)
 #   EMBED    embedding GGUF in /models (or a full path): /v1/embeddings (Qwen3-Embedding); off when unset
 #   RERANK   reranker GGUF in /models (or a full path): /v1/rerank (Qwen3-Reranker); off when unset
 #   EMBED_CTX  the most tokens a text may have for EMBED / RERANK (default 8192)
@@ -94,6 +95,25 @@ elif [ -n "$CHAT_TEMPLATE" ]; then
     set -- "$@" --chat-template "$CHAT_TEMPLATE"
 fi
 [ -n "$CHAT_TEMPLATE_KWARGS" ] && set -- "$@" --chat-template-kwargs "$CHAT_TEMPLATE_KWARGS"
+if [ -n "$LORA" ]; then
+    IFS=',' read -ra _LORAS <<< "$LORA"
+    for _item in "${_LORAS[@]}"; do
+        _item="${_item#"${_item%%[![:space:]]*}"}"
+        _item="${_item%"${_item##*[![:space:]]}"}"
+        [ -n "$_item" ] || continue
+        _p="$_item"; _sc=""
+        if [ ! -e "$_p" ] && [[ "$_item" == *:* ]]; then
+            _cand="${_item%:*}"
+            _suf="${_item##*:}"
+            case "$_cand" in /*) ;; *) _cand="/models/$_cand" ;; esac
+            if [ -e "$_cand" ]; then _p="$_cand"; _sc=":$_suf"; fi
+        else
+            case "$_p" in /*) ;; *) _p="/models/$_p" ;; esac
+        fi
+        [ -e "$_p" ] || { echo "ruby: $_p (LORA) not found" >&2; exit 1; }
+        set -- "$@" --lora "${_p}${_sc}"
+    done
+fi
 if [ -n "$API_KEY" ]; then
     printf '%s' "$API_KEY" > /tmp/.api-key
     chmod 600 /tmp/.api-key
