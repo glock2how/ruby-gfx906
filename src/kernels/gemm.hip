@@ -2,6 +2,7 @@
 // formulas are ggml's dequantize_row_* (ggml-quants.c, MIT), one 32-weight sub-block a thread.
 #include "common.cuh"
 #include "gemm.h"
+#include "kv_tq4.cuh"
 #include <hip/hip_fp16.h>
 #include "device.h"
 #include "mv.h"
@@ -1500,6 +1501,17 @@ __global__ void __launch_bounds__(256) k_attn_q8_to_f16(const uint8_t * __restri
     dst[row_idx * hd + t] = __float2half((float) (int8_t) row[16 + t] * d);
 }
 
+// Dequantize one KV head g of a TQ4 KV cache ([nk][n_head_kv][136]) into rotated fp16 [nk][hd] (hd = 256)
+__global__ void __launch_bounds__(256) k_attn_tq4_to_f16(const uint8_t * __restrict__ src, __half * __restrict__ dst,
+                                                         int g, int n_head_kv, int hd) {
+    const int t = threadIdx.x;
+    const int64_t row_idx = (int64_t) blockIdx.x;
+    const uint8_t * row = src + (row_idx * n_head_kv + g) * TQ4_RB;
+    const float d = __half2float(((const __half *) row)[t >> 6]);
+    const int q = tq4_nibble_i8(tq4_get_nibble(row + 8, t));
+    dst[row_idx * hd + t] = __float2half((float) q * d);
+}
+
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
                 int n_head, int n_head_kv, int hd, float scale, int kv_type) {
     const int G = n_head / n_head_kv;
@@ -1510,7 +1522,7 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
     grow(as_, (size_t) G * tb * nkmax * 4, st_);
     grow(ap_, (size_t) G * tb * nkmax * 2, st_);
     grow(ao_, (size_t) G * tb * hd * 4, st_);
-    if (kv_type == 1) {
+    if (kv_type != 0) {
         grow(ak_, (size_t) nkmax * hd * 2, st_);
         grow(av_, (size_t) nkmax * hd * 2, st_);
     }
@@ -1523,6 +1535,12 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
         if (kv_type == 1) {
             k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
             k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
+            kh = ak_.as<__half>();
+            vh = av_.as<__half>();
+            ldkv = (rocblas_int) hd;
+        } else if (kv_type == 2) {
+            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
+            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
             kh = ak_.as<__half>();
             vh = av_.as<__half>();
             ldkv = (rocblas_int) hd;

@@ -6,6 +6,7 @@
 #include "qwen35.h"
 #include "../clef/clef.h"
 #include "gemm.h"
+#include "kv_tq4.cuh"
 #include "../qwen4-35b-a3b/dflash2.h"
 #include <cstdio>
 #include <cstdlib>
@@ -1235,7 +1236,7 @@ static __device__ __forceinline__ void attn_prep_body(const float * __restrict__
                             const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
                             uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
                             RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr) {
-    const int64_t rb = q8 ? 16 + hd : 2 * hd;   // bytes a (position, kv head) cache row
+    const int64_t rb = kv_row_bytes(q8, hd);   // bytes a (position, kv head) cache row
     extern __shared__ float sh[];   // hd + 8
     const int b = blockIdx.x, t = threadIdx.x;
     {   // token blockIdx.y (forward_n): its rows, cache rows and positions
@@ -1275,7 +1276,19 @@ static __device__ __forceinline__ void attn_prep_body(const float * __restrict__
         const float x0 = sh[i], x1 = sh[i + half];
         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
     }
-    if (isq) {
+    if (q8 == KV_TQ4) {
+        __syncthreads();   // RoPE done reading sh[0..hd-1]
+        if (isq) {
+            qout[h * hd + t] = tq4_fwht256_block(r, sh, t, false);
+            gate[h * hd + t] = qg[(int64_t) h * 2 * hd + hd + t];
+        } else {
+            const float kr = tq4_fwht256_block(r, sh, t, false);
+            tq4_quantize_row_256(kr, kc + h * rb, t);
+            __syncthreads();
+            const float vr = tq4_fwht256_block(vin[h * hd + t], sh, t, false);
+            tq4_quantize_row_256(vr, vc + h * rb, t);
+        }
+    } else if (isq) {
         qout[h * hd + t] = r;
         gate[h * hd + t] = qg[(int64_t) h * 2 * hd + hd + t];
     } else if (!q8) {
@@ -1527,6 +1540,112 @@ template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_q8(const float * __restrict__ q, const uint8_t * __restrict__ K,
         const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
     attn_split_q8_body<G>(q, K, V, part, n_kv, n_head_kv, CH, scale, n_head, gridDim.y);
+}
+
+// k_attn_split on the TQ4 rotated 4-bit KV cache: rows of 4 fp16 scales + 128 B Lloyd-Max nibbles (136 B).
+// Q is already rotated in attn_prep_body; V accumulates in rotated space and attn_combine runs one inverse FWHT-256.
+template <int G>
+static __device__ __forceinline__ void attn_split_tq4_body(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head, int nch) {
+    constexpr int HD = 256, RB = TQ4_RB;
+    __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
+    const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
+    if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
+    const int64_t rs = (int64_t) n_head_kv * RB;
+    __syncthreads();
+    for (int pb = p0; pb < p1; pb += 32) {
+        const int p = pb + key;
+        float s[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) s[h] = 0.0f;
+        const uint8_t * kr = K + (int64_t) min(p, p1 - 1) * rs + kvh * RB;
+        const uint32_t * kq32 = (const uint32_t *) (kr + 8);
+        const __half * ks = (const __half *) kr;
+#pragma unroll 1
+        for (int u = 0; u < 4; ++u) {
+            const int blk = (u >> 1);
+            const uint32_t kw = kq32[2 * (part8 + 8 * blk) + (u & 1)];
+            const float ddu = __half2float(ks[(part8 >> 2) + 2 * blk]);
+            const int base = 16 * (part8 + 8 * blk) + 8 * (u & 1);
+#pragma unroll 1
+            for (int hi = 0; hi < 2; ++hi) {
+                const uint32_t v = (uint32_t) tq4_lut4_i8((hi ? (kw >> 4) : kw) & 0x0F0F0F0Fu);
+                const float f0 = ddu * (float) (int8_t) (v & 0xFFu);
+                const float f1 = ddu * (float) (int8_t) ((v >> 8) & 0xFFu);
+                const float f2 = ddu * (float) (int8_t) ((v >> 16) & 0xFFu);
+                const float f3 = ddu * (float) (int8_t) (v >> 24);
+                const int i0 = base + 4 * hi;
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    s[h] = fmaf(qs[h][i0 + 0], f0, s[h]);
+                    s[h] = fmaf(qs[h][i0 + 1], f1, s[h]);
+                    s[h] = fmaf(qs[h][i0 + 2], f2, s[h]);
+                    s[h] = fmaf(qs[h][i0 + 3], f3, s[h]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+        }
+        if (part8 == 0)
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h][key] = p < p1 ? s[h] * scale : -INFINITY;
+        __syncthreads();
+        if (t < 32 * G) {
+            const int h = t >> 5, k = t & 31;
+            const float x = sc[h][k];
+            float mx = x;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float mo = ml[h][0], mn = fmaxf(mo, mx);
+            const float e = x == -INFINITY ? 0.0f : expf(x - mn);
+            float sum = e;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+            sc[h][k] = e;
+            if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+#pragma unroll 1
+        for (int k0 = 0; k0 < 32; k0 += 4) {
+            uint32_t vp[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t * vr = V + (int64_t) min(pb + k0 + j, p1 - 1) * rs + kvh * RB;
+                const uint32_t nb = tq4_get_nibble(vr + 8, t);
+                const uint32_t hs = ((const uint16_t *) vr)[t >> 6];
+                vp[j] = nb | (hs << 16);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                __half sh_v; uint16_t hu = (uint16_t) (vp[j] >> 16);
+                __builtin_memcpy(&sh_v, &hu, 2);
+                const float v = __half2float(sh_v) * (float) tq4_nibble_i8(vp[j] & 0xFu);
+#pragma unroll
+                for (int h = 0; h < G; ++h) acc[h] = fmaf(sc[h][k0 + j], v, acc[h]);
+            }
+        }
+        __syncthreads();
+    }
+    float * pa = part + (int64_t) ch * n_head * HD;
+    float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
+    if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_split_tq4(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
+    attn_split_tq4_body<G>(q, K, V, part, n_kv, n_head_kv, CH, scale, n_head, gridDim.y);
 }
 
 // k_attn_split / k_attn_split_q8 reworked for long contexts (ruby; the default, G9_ATTN2=0: the old kernels; gqa 6).
@@ -1927,7 +2046,7 @@ __global__ void __launch_bounds__(256) k_attn_splitq_q8(const float * __restrict
 // serial loop ran ~27 GB/s at 256 chunks (3.66 ms a token at 258K f16). nch <= ATTN_NCH_MAX.
 #define ATTN_NCH_MAX 1024
 #define ATTN_CG 16
-template <int QB, int GW>
+template <int QB, int GW, bool INV_FWHT = false>
 static __device__ __forceinline__ float attn_combine_body(const float * __restrict__ part, const float * __restrict__ gate,
                                float * __restrict__ out, int nch, int n_head, int h, int by) {
     constexpr int HD = 256, BT = QB * GW * 64;
@@ -1991,19 +2110,59 @@ static __device__ __forceinline__ float attn_combine_body(const float * __restri
             for (int k = 0; k < ATTN_CG; ++k) n += accn[qb][k][lane];
         }
     }
-    if (gs == 0) {
-        const float gg = gate[h * HD + d];
-        const float v = (n / den) * (1.0f / (1.0f + expf(-gg)));
-        out[h * HD + d] = v;
-        return v;   // R8 also packs this same lane's value into q8_1
+    if constexpr (INV_FWHT) {
+        // QB == 4: one block owns all 256 dims. Reuse wsh[0..255] and red[0..255] for single inverse FWHT-256.
+        __syncthreads();
+        if (gs == 0) wsh[d] = n / den;
+        __syncthreads();
+        if (t < HD) {
+            float v = wsh[t];
+            { float p = tq4_xor1(v);  v = (t & 1)  ? (p - v) : (v + p); }
+            { float p = tq4_xor2(v);  v = (t & 2)  ? (p - v) : (v + p); }
+            { float p = tq4_xor4(v);  v = (t & 4)  ? (p - v) : (v + p); }
+            { float p = tq4_xor8(v);  v = (t & 8)  ? (p - v) : (v + p); }
+            { float p = tq4_xor16(v); v = (t & 16) ? (p - v) : (v + p); }
+            { float p = tq4_xor32(v); v = (t & 32) ? (p - v) : (v + p); }
+            red[t] = v;
+        }
+        __syncthreads();
+        if (t < HD) {
+            const int q = t & 63, w = t >> 6;
+            const float a0 = red[q], a1 = red[64 + q], a2 = red[128 + q], a3 = red[192 + q];
+            const float b0 = (w & 1) ? (a0 - a1) : (a0 + a1);
+            const float b1 = (w & 1) ? (a2 - a3) : (a2 + a3);
+            const float y = ((w & 2) ? (b0 - b1) : (b0 + b1)) * 0.0625f * tq4_sign(t);
+            const float gg = gate[h * HD + t];
+            const float v = y * (1.0f / (1.0f + expf(-gg)));
+            out[h * HD + t] = v;
+            return v;
+        }
+        return 0.0f;
+    } else {
+        if (gs == 0) {
+            const float gg = gate[h * HD + d];
+            const float v = (n / den) * (1.0f / (1.0f + expf(-gg)));
+            out[h * HD + d] = v;
+            return v;   // R8 also packs this same lane's value into q8_1
+        }
+        return 0.0f;    // non-writers, unused
     }
-    return 0.0f;    // non-writers, unused
 }
 
-template <int QB, int GW>
+template <int QB, int GW, bool INV_FWHT = false>
 __global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate,
                                float * __restrict__ out, int nch, int n_head) {
-    attn_combine_body<QB, GW>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
+    attn_combine_body<QB, GW, INV_FWHT>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
+}
+
+// In-place inverse FWHT-256 + optional sigmoid gate for Gemm::attn(..., KV_TQ4) prefill outputs [rows][256]
+__global__ void __launch_bounds__(256) k_tq4_inv_gate(float * __restrict__ ao, const float * __restrict__ gate, int rows) {
+    __shared__ float sh[256];
+    const int r = blockIdx.x, t = threadIdx.x;
+    if (r >= rows) return;
+    const int64_t idx = (int64_t) r * 256 + t;
+    const float y = tq4_fwht256_block(ao[idx], sh, t, true);
+    ao[idx] = gate ? y * (1.0f / (1.0f + expf(-gate[idx]))) : y;
 }
 
 // rows = query tokens x heads. Few rows (decode, MTP 1 verify, a slot): a block a 64-dim quarter, 16 waves over the
@@ -2011,7 +2170,12 @@ __global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __r
 // combine kernel time (rocprofv3): 4 waves 923 ms, a block a row 1045, 16 waves 1579; the old serial loop 967.
 // G9_ATTN_CW (tuning): the many-row shape, 16 / 4 / 1 waves a quarter block, 0 a block a row.
 static int g_ac_mul = 1;   // row split: 2 (half the rows a launch; the kernel choice, and so the order of the sums, is the one-card one)
-static void attn_combine(hipStream_t st, const float * part, const float * gate, float * out, int nch, int rows) {
+static void attn_combine(hipStream_t st, const float * part, const float * gate, float * out, int nch, int rows, bool inv_fwht = false) {
+    if (inv_fwht) {
+        if (rows * g_ac_mul <= 48) k_attn_combine<4, 4, true><<<dim3(rows, 1), 1024, 0, st>>>(part, gate, out, nch, rows);
+        else k_attn_combine<4, 1, true><<<dim3(rows, 1), 256, 0, st>>>(part, gate, out, nch, rows);
+        return;
+    }
     static const int cw = getenv("G9_ATTN_CW") ? atoi(getenv("G9_ATTN_CW")) : 4;
     const int w = rows * g_ac_mul <= 48 ? 16 : cw;
     if (w >= 16) k_attn_combine<1, 16><<<dim3(rows, 4), 1024, 0, st>>>(part, gate, out, nch, rows);
@@ -2549,9 +2713,12 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     const int hd = c.head_dim;
-    kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
-    if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
-    kv_rb_ = kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
+    const char * kv_env = getenv("G9_KV");
+    kv_type_ = o.kv_type ? o.kv_type : (o.kv_q8 ? KV_Q8 : (kv_env && !strcmp(kv_env, "tq4") ? KV_TQ4 : (kv_env && !strcmp(kv_env, "q8_0") ? KV_Q8 : KV_F16)));
+    kvq8_ = kv_type_ == KV_Q8;
+    if (kv_type_ != KV_F16 && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8))
+        throw std::runtime_error("qwen35: q8_0/tq4 KV needs head_dim 256, gqa <= 8");
+    kv_rb_ = kv_row_bytes(kv_type_, c.head_dim);
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
     if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
@@ -2657,7 +2824,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (direct_tk) G9_CK(hipHostGetDevicePointer((void **) &tk_mapped_, tk_host_, 0));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
     attn_part_.alloc((size_t) attn_nch() * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= attn_nch() chunks, NMAX tokens or BMAX batched columns
-    attn_old_ = !kvq8_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
+    attn_old_ = kv_type_ == KV_F16 && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
     hrow_.resize(NB * E);
     if (c.qwen4) {
         const size_t HC = c.hc, NL = (size_t) (c.hc_rank + c.hc + 63) / 64 * 64;   // down_inject rows (v4: padded to 64)
@@ -3156,12 +3323,12 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
                            ip_[il].as<__half>(), q4_pool_pos_.as<int>(), pbase, pos_off_};
         k_q4_r8_prep<<<dim3(c.n_head + c.n_head_kv + 1, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
-            c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_, ix);
+            c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_, ix);
         if (q4_attn(il, pos4, nt, pbase, true)) return;   // selected attention sees the new pools and KV rows
     } else {
         k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
-            c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_);
+            c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_);
     }
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
@@ -3169,7 +3336,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
     constexpr int AQN = 5;   // query tokens a launch of the kernels below (their local memory: 8 do not fit)
     static const bool aq8 = getenv("G9_ATTNQ_Q8") != nullptr;   // q8_0 multi-query: compute-bound, +3 % at 32K, -4 % at 258K: opt-in
-    if (nt > 1 && nt <= AQN && !attn_old_ && !pertok && (!kvq8_ || aq8) && c.n_head / c.n_head_kv == 6 && chf(pbase + 1) == chf(pbase + nt)) {
+    if (nt > 1 && nt <= AQN && !attn_old_ && !pertok && kv_type_ != KV_TQ4 && (!kvq8_ || aq8) && c.n_head / c.n_head_kv == 6 && chf(pbase + 1) == chf(pbase + nt)) {
         const int n0 = pbase + 1, CH = chf(pbase + nt), nch = (pbase + nt + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
 #define G9_AQ(NQ) if (a2) { if (kvq8_) k_attn_split2<6, true, 1, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), Kp, Vp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); \
@@ -3184,14 +3351,15 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
     static const bool apf_q8 = !getenv("G9_ATTN_PF_Q8") || atoi(getenv("G9_ATTN_PF_Q8")) != 0;
-    if (nt > NMAX && gemm_ && (!kvq8_ || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
-        gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
-                    c.attn_scale, kvq8_ ? 1 : 0);
+    if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
+        gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
+                    c.attn_scale, kv_type_);
+        if (kv_type_ == KV_TQ4) k_tq4_inv_gate<<<nt * c.n_head, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(), nt * c.n_head);
         out_attn(il, nt);
         return;
     }
-    const bool wide = nt > AQN && nt <= NMAX && !pertok && (!kvq8_ || aq8) && chf(pbase + 1) == chf(pbase + nt);   // a check of 6 to 8 tokens: two groups
-    if ((nt > NMAX || wide) && !attn_old_ && c.n_head / c.n_head_kv == 6) {   // prefill chunk: groups of AQN query tokens
+    const bool wide = nt > AQN && nt <= NMAX && !pertok && kv_type_ != KV_TQ4 && (!kvq8_ || aq8) && chf(pbase + 1) == chf(pbase + nt);   // a check of 6 to 8 tokens: two groups
+    if ((nt > NMAX || wide) && !attn_old_ && kv_type_ != KV_TQ4 && c.n_head / c.n_head_kv == 6) {   // prefill chunk: groups of AQN query tokens
         for (int g0 = 0, st = wide ? (nt + 1) / 2 : AQN; g0 < nt; g0 += st) {
             const int nq = std::min(st, nt - g0), nk = pbase + g0 + nq;
             const int n0 = pbase + g0 + 1, CH = chf(nk), nch = (nk + CH - 1) / CH;
@@ -3219,10 +3387,11 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     } else {   // chunks of a multiple of 32 keys, at most 256 of them
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
-#define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
+#define G9_AS(G) if (kv_type_ == KV_TQ4) k_attn_split_tq4<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
+                 else if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
         static const bool a2_q4 = getenv("G9_ATTN2_Q4") && atoi(getenv("G9_ATTN2_Q4")) != 0;
-        if (a2) {
+        if (a2 && kv_type_ != KV_TQ4) {
             if (kvq8_) k_attn_split2<6, true, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
             else k_attn_split2<6, false, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
         } else if (a2_q4 && kvq8_ && c.n_head / c.n_head_kv == 8) {
@@ -3234,9 +3403,9 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         }
 #undef G9_AS
         if (r8 && nt == 1) {
-            q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, c.n_head, Q4R8Chunks{{nch}});
+            q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, c.n_head, Q4R8Chunks{{nch}}, 1, 0, kv_type_ == KV_TQ4);
             q8_src_ = ao_.as<float>();
-        } else attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, c.n_head);
+        } else attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, c.n_head, kv_type_ == KV_TQ4);
     }
     }
     out_attn(il, nt);
@@ -3967,12 +4136,13 @@ void Qwen35::layer_attn_b(int il, const int * slots, int B) {
         k_attn_prep<<<dim3(nh + nkv, 1), hd, (hd + 8) * 4, st_>>>(qg_.as<float>() + (size_t) b * 2 * nh * hd, kk_.as<float>() + (size_t) b * nkv * hd,
             vv_.as<float>() + (size_t) b * nkv * hd, Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>() + qo,
             gate_.as<float>() + qo, K + (size_t) pb * nkv * kv_rb_, V + (size_t) pb * nkv * kv_rb_, nh, nkv, hd, c.eps, rp, pb + st_po(s), pb + st_po(s), pb + st_po(s), pb + st_po(s),
-            kvq8_ ? 1 : 0);
+            kv_type_);
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(nkv, nch);
-#define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
+#define G9_AS(G) if (kv_type_ == KV_TQ4) k_attn_split_tq4<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
+                 else if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const __half *) K, (const __half *) V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh)
-        if (attn2_on() && nh / nkv == 6) {
+        if (attn2_on() && kv_type_ != KV_TQ4 && nh / nkv == 6) {
             if (kvq8_) k_attn_split2<6, true, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh);
             else k_attn_split2<6, false, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh);
         } else
@@ -3981,7 +4151,7 @@ void Qwen35::layer_attn_b(int il, const int * slots, int B) {
             case 5: G9_AS(5); break; case 6: G9_AS(6); break; case 7: G9_AS(7); break; default: G9_AS(8); break;
         }
 #undef G9_AS
-        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh, kv_type_ == KV_TQ4);
     }
     out_attn(il, B);
 }

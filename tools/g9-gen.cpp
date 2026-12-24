@@ -70,7 +70,8 @@ int main(int argc, char ** argv) {
     std::string mtp_file, image, mmproj, dflash;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
-    bool kv_q8 = false, kv_host = false, pfile = false;
+    int kv_type = 0;
+    bool kv_host = false, pfile = false;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -93,7 +94,13 @@ int main(int argc, char ** argv) {
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
-        else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
+        else if (a == "--kv") {
+            const std::string v = next();
+            if (v == "f16") kv_type = 0;
+            else if (v == "q8_0") kv_type = 1;
+            else if (v == "tq4") kv_type = 2;
+            else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, or tq4)\n", v.c_str()); return 1; }
+        }            // KV cache type: f16 (default), q8_0, or tq4
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF
         else if (a == "--ctx") n_ctx = std::stoi(next());
@@ -279,7 +286,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_q8;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
+        if (kv_type == 2) { fprintf(stderr, "g9-gen: Inkling supports f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); }
+        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_type != 0;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (check_pf_) io.all_logits = true;
         try {
@@ -367,9 +375,9 @@ int main(int argc, char ** argv) {
                 if (const char * x = getenv(v); x && *x) throw std::runtime_error(std::string("G9_LAYERS and ") + v + " exclude each other");
         }
         if (!sl || !*sl)   // a slice is smaller than the whole model fit_qwen sizes
-            fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
+            fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_type, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
-    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
+    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
     if (batch > 0) o.n_slots = batch;
     o.dflash_path = dflash;
     Qwen35 m(f, mc.qwen, o);

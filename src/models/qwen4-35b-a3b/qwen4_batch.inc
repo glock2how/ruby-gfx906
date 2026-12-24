@@ -15,28 +15,32 @@ struct AttnBTab { AttnBCol c[8]; };
 
 __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
         const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
-        int n_head, int n_head_kv, int hd, float eps, RopeP rp, int q8 = 0) {
+        int n_head, int n_head_kv, int hd, float eps, RopeP rp, int kv_type = 0) {
     const int b = blockIdx.y;   // the body offsets its rows by blockIdx.y: undo it for the per-column cache rows and positions
-    const int64_t back = (int64_t) b * n_head_kv * (q8 ? 16 + hd : 2 * hd);
+    const int64_t back = (int64_t) b * n_head_kv * kv_row_bytes(kv_type, hd);
     const int p = tab.c[b].pos - b;
-    attn_prep_body(qg, kin, vin, qn, kn, qout, gate, tab.c[b].kc - back, tab.c[b].vc - back, n_head, n_head_kv, hd, eps, rp, p, p, p, p, q8, nullptr);
+    attn_prep_body(qg, kin, vin, qn, kn, qout, gate, tab.c[b].kc - back, tab.c[b].vc - back, n_head, n_head_kv, hd, eps, rp, p, p, p, p, kv_type, nullptr);
 }
 
-template <int G, bool Q8 = false>
+template <int G, int KV_MODE = KV_F16>
 __global__ void __launch_bounds__(256) k_attn_split_b(AttnBTab tab, const float * __restrict__ q, float * __restrict__ part,
         int64_t qs, int64_t ps, int n_head_kv, float scale, int n_head) {
     const int b = blockIdx.z, ch = blockIdx.y;
     const AttnBCol & c = tab.c[b];
     if (ch >= c.nch) return;
-    if constexpr (Q8) attn_split_q8_body<G>(q + b * qs, (const uint8_t *)c.K, (const uint8_t *)c.V, part + b * ps,
-                                                c.n_kv, n_head_kv, c.CH, scale, n_head, c.nch);
+    if constexpr (KV_MODE == KV_TQ4) attn_split_tq4_body<G>(q + b * qs, (const uint8_t *)c.K, (const uint8_t *)c.V, part + b * ps,
+                                                            c.n_kv, n_head_kv, c.CH, scale, n_head, c.nch);
+    else if constexpr (KV_MODE == KV_Q8) attn_split_q8_body<G>(q + b * qs, (const uint8_t *)c.K, (const uint8_t *)c.V, part + b * ps,
+                                                               c.n_kv, n_head_kv, c.CH, scale, n_head, c.nch);
     else attn_split_body<G>(q + b * qs, c.K, c.V, part + b * ps, c.n_kv, n_head_kv, c.CH, scale, n_head, blockIdx.x, ch, c.nch);
 }
 
+template <bool INV_FWHT = false>
 __global__ void __launch_bounds__(1024) k_attn_combine_b(AttnBTab tab, const float * __restrict__ part, const float * __restrict__ gate,
         float * __restrict__ out, int64_t qs, int64_t ps, int n_head) {
     const int b = blockIdx.z;
-    attn_combine_body<1, 16>(part + b * ps, gate + b * qs, out + b * qs, tab.c[b].nch, n_head, blockIdx.x, blockIdx.y);
+    if constexpr (INV_FWHT) attn_combine_body<4, 4, true>(part + b * ps, gate + b * qs, out + b * qs, tab.c[b].nch, n_head, blockIdx.x, 0);
+    else attn_combine_body<1, 16, false>(part + b * ps, gate + b * qs, out + b * qs, tab.c[b].nch, n_head, blockIdx.x, blockIdx.y);
 }
 
 const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, int B) {
@@ -224,7 +228,7 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B, const int *offsets) {
     // attention, as before (G9_QSA_B=0: off; 2: VRAM f16 KV only)
     static const int qb = getenv("G9_QSA_B") ? atoi(getenv("G9_QSA_B")) : 1;
     bool selb = qb > 0 && !dense && B > 1 && qsa_on_ && P > 0 && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv &&
-                (qb == 1 || (!kvh_ && !kvq8_)) && (!kvh_ || qsa_S_ >= qsa_kb_);
+                (qb == 1 || (!kvh_ && kv_type_ == KV_F16)) && (!kvh_ || qsa_S_ >= qsa_kb_);
     for (int b = 0; selb && b < B; ++b) { use_slot(slots[b]); selb = (n_past_ + (offsets ? offsets[b] : b % vc_)) + 1 > c.idx_topk + P - 1; }
     // q4-slotsmax: the indexer cache rows of all B columns in two launches, not two a column (G9_IDX_B=0: off)
     static const bool ixb = !getenv("G9_IDX_B") || atoi(getenv("G9_IDX_B")) != 0;
@@ -278,7 +282,7 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B, const int *offsets) {
         }
         use_slot(keep);
         k_attn_prep_b<<<dim3(nh + nkv, B), hd, (hd + 8) * 4, st_>>>(pt, qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), Vv(L(il, "attn_q_norm.weight")),
-            Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kvq8_ ? 1 : 0);
+            Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kv_type_);
         mv(L(il, "indexer.q_proj.weight"), xn_.as<float>(), E, qir_.as<float>(), B);
         k_idx_q_b<<<dim3(NHI, B), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, qt);
         k_qsa_score_b<4><<<dim3((nbmax + 255) / 256, B), 256, 0, st_>>>(qt, qiq_.as<float>(), qsc_.as<float>(), qsa_ldsc_, P, 1.0f / sqrtf((float) DI));
@@ -291,12 +295,15 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B, const int *offsets) {
             use_slot(keep);
         }
         const int Wb = kvh_ ? qsa_W_ / P : 1;
-        if (kvq8_) k_attn_sel_b<8, true><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, Wb,
+        if (kv_type_ == KV_TQ4) k_attn_sel_b<8, KV_TQ4><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, Wb,
             qpart_.as<float>(), nkv, B * nh, c.attn_scale, nh);
-        else k_attn_sel_b<8, false><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, Wb,
+        else if (kvq8_) k_attn_sel_b<8, KV_Q8><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, Wb,
+            qpart_.as<float>(), nkv, B * nh, c.attn_scale, nh);
+        else k_attn_sel_b<8, KV_F16><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, Wb,
             qpart_.as<float>(), nkv, B * nh, c.attn_scale, nh);
         // attn_combine picks k_attn_combine<1, 16> for one column's nh <= 48 rows: the same kernel for B nh rows
-        k_attn_combine<1, 16><<<dim3(B * nh, 4), 1024, 0, st_>>>(qpart_.as<float>(), gate_.as<float>(), ao_.as<float>(), QSA_NCH, B * nh);
+        if (kv_type_ == KV_TQ4) k_attn_combine<4, 4, true><<<dim3(B * nh, 1), 1024, 0, st_>>>(qpart_.as<float>(), gate_.as<float>(), ao_.as<float>(), QSA_NCH, B * nh);
+        else k_attn_combine<1, 16, false><<<dim3(B * nh, 4), 1024, 0, st_>>>(qpart_.as<float>(), gate_.as<float>(), ao_.as<float>(), QSA_NCH, B * nh);
     }
     if (dense && !q4_attn_dense_b(il, slots, B, offsets)) throw std::runtime_error("qwen4: batched attention");
     out_attn(il, B);
@@ -326,10 +333,11 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B, const int *offset
     use_slot(keep);
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     k_attn_prep_b<<<dim3(nh + nkv, B), hd, (hd + 8) * 4, st_>>>(tab, qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), Vv(L(il, "attn_q_norm.weight")),
-        Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kvq8_ ? 1 : 0);
-    auto split = kvq8_ ? k_attn_split_b<8, true> : k_attn_split_b<8>;
+        Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kv_type_);
+    auto split = kv_type_ == KV_TQ4 ? k_attn_split_b<8, KV_TQ4> : (kvq8_ ? k_attn_split_b<8, KV_Q8> : k_attn_split_b<8, KV_F16>);
     split<<<dim3(nkv, ncm, B), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
-    k_attn_combine_b<<<dim3(nh, 4, B), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
+    if (kv_type_ == KV_TQ4) k_attn_combine_b<true><<<dim3(nh, 1, B), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
+    else k_attn_combine_b<false><<<dim3(nh, 4, B), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
     return true;
 }
 
@@ -351,14 +359,18 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
-    auto split = kvq8_ ? k_attn_split_b<8, true> : k_attn_split_b<8>;
+    auto split = kv_type_ == KV_TQ4 ? k_attn_split_b<8, KV_TQ4> : (kvq8_ ? k_attn_split_b<8, KV_Q8> : k_attn_split_b<8, KV_F16>);
     split<<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
     if (r8) {
         Q4R8Chunks chunks{};
         for (int b = 0; b < nt; ++b) chunks.n[b] = tab.c[b].nch;
-        q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, nh, chunks, nt, ps);
+        q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, nh, chunks, nt, ps, kv_type_ == KV_TQ4);
         q8_src_ = ao_.as<float>();
-    } else k_attn_combine_b<<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
+    } else if (kv_type_ == KV_TQ4) {
+        k_attn_combine_b<true><<<dim3(nh, 1, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
+    } else {
+        k_attn_combine_b<false><<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
+    }
     return true;
 }
 
@@ -376,20 +388,21 @@ void Qwen35::q4_attn_col(int il, int col) {
     k_attn_prep<<<dim3(nh + nkv, 1), hd, (hd + 8) * 4, st_>>>(qg_.as<float>() + (size_t) col * 2 * nh * hd, kk_.as<float>() + (size_t) col * nkv * hd,
         vv_.as<float>() + (size_t) col * nkv * hd, Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>() + qo,
         gate_.as<float>() + qo, (uint8_t *) kv_k_[il].p + row * rowb, (uint8_t *) kv_v_[il].p + row * rowb, nh, nkv, hd, c.eps, rp,
-        pos, pos, pos, pos, kvq8_ ? 1 : 0, img_pos_);
+        pos, pos, pos, pos, kv_type_, img_pos_);
     if (!sel) {
         const int n_kv = pb + 1;
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(nkv, nch);
         const uint8_t * K = (const uint8_t *) kv_k_[il].p, * V = (const uint8_t *) kv_v_[il].p;
-#define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
+#define G9_AS(G) if (kv_type_ == KV_TQ4) k_attn_split_tq4<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
+                 else if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const __half *) K, (const __half *) V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh)
         switch (nh / nkv) {
             case 1: G9_AS(1); break; case 2: G9_AS(2); break; case 3: G9_AS(3); break; case 4: G9_AS(4); break;
             case 5: G9_AS(5); break; case 6: G9_AS(6); break; case 7: G9_AS(7); break; default: G9_AS(8); break;
         }
 #undef G9_AS
-        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh, kv_type_ == KV_TQ4);
         return;
     }
     // q4_attn for one token (s0 = 0): indexer query, block scores, top-K blocks, attention over the selection
