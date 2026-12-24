@@ -621,7 +621,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));
     const ggml_type tg = Wg.L.type, td = Wd.L.type;
     auto kq = [](const DevMat & W, ggml_type t, int64_t K_, int64_t N_) {
-        const int G = t == GGML_TYPE_Q6_K ? 2 : 1;
+        const int G = (t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q3_K) ? 2 : 1;
         return !W.L.row && W.L.type == t && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / (256 * G) && W.L.n_rg == N_ / 64;
     };
     auto q8 = [](const DevMat & W, int64_t K_, int64_t N_) {
@@ -641,15 +641,24 @@ bool Qwen35::q4_moe(int il, int nt) {
         }
         return false;
     }
+    static const bool iq_fuse = !getenv("G9_IQ4_FUSE") || atoi(getenv("G9_IQ4_FUSE")) != 0;   // 0: IQ4_XS / Q4_K-down / Q3_K / Q2_K on layer_moe
     if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
     else {
-    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
-    if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
+        const bool tg_ok = tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K ||
+                           (iq_fuse && (tg == GGML_TYPE_IQ4_XS || tg == GGML_TYPE_Q3_K || tg == GGML_TYPE_Q2_K));
+        const bool td_ok = td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K ||
+                           (iq_fuse && (td == GGML_TYPE_IQ4_XS || td == GGML_TYPE_Q4_K));
+        if (!tg_ok || !td_ok) return false;
+        if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
     }
-    const ggml_type ts = Sg.L.type;   // the shared expert: Q8_0, or Q5_K (blk.40, the MTP layer)
+    const ggml_type ts = Sg.L.type;   // the shared expert: Q8_0, or Q4_K / Q5_K (blk.40, the MTP layer)
     if (ts == GGML_TYPE_Q8_0) { if (!q8(Sg, E, F) || !q8(Su, E, F) || !q8(Sd, F, E)) return false; }
     else if (e8) return false;
-    else if (ts != GGML_TYPE_Q5_K || !kq(Sg, ts, E, F) || !kq(Su, ts, E, F) || !kq(Sd, ts, F, E)) return false;
+    else if (ts == GGML_TYPE_Q4_K) {
+        if (!iq_fuse || (tg != GGML_TYPE_Q4_K) || (td != GGML_TYPE_Q4_K) || !kq(Sg, ts, E, F) || !kq(Su, ts, E, F) || !kq(Sd, ts, F, E)) return false;
+    }
+    else if (ts != GGML_TYPE_Q5_K || (tg != GGML_TYPE_Q4_K && tg != GGML_TYPE_Q5_K) || (td != GGML_TYPE_Q5_K && td != GGML_TYPE_Q6_K) ||
+             !kq(Sg, ts, E, F) || !kq(Su, ts, E, F) || !kq(Sd, ts, F, E)) return false;
     if (Sg.L.rg_bytes != Su.L.rg_bytes) return false;
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
@@ -722,7 +731,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;
     const bool small = r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 &&
                        !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
-    const bool pair_gu = small && r3 != 3 && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) &&
+    const bool pair_gu = small && r3 != 3 && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K || tg == GGML_TYPE_IQ4_XS) &&
                          !(gug > 0 && nt >= std::max(2, gmin));
     const bool tile_dn = small && r3 != 2;
     if (pair_gu || tile_dn) {
@@ -735,27 +744,42 @@ bool Qwen35::q4_moe(int il, int nt) {
             !o_.reader && !g_q4_slots && q4_cols() && !pair_gu && !(gug > 0 && nt >= std::max(2, gmin)))
         q4_r9_gu(nt, Wg, Wu, ids, y8, Sg, Su, hq, shq, st_);
     else if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
-        q4_gu_g(tg, s8, Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, nt, std::min(gug, 8), st_);
+        q4_gu_g(tg, ts, Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, nt, std::min(gug, 8), st_);
     else if (pair_gu) {
         const dim3 grid(F / 64, nz + (nt + 1) / 2);
 #define Q4_PAIR(T_) k_q4_gu_pair<T_><<<grid, 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, y8, \
                                                            Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq)
-        if (tg == GGML_TYPE_Q4_K) Q4_PAIR(GGML_TYPE_Q4_K);
+        if (tg == GGML_TYPE_IQ4_XS) Q4_PAIR(GGML_TYPE_IQ4_XS);
+        else if (tg == GGML_TYPE_Q4_K) Q4_PAIR(GGML_TYPE_Q4_K);
         else Q4_PAIR(GGML_TYPE_Q5_K);
 #undef Q4_PAIR
     }
     else if (e8) Q4_GU(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
-    else if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
+    else if (tg == GGML_TYPE_IQ4_XS) Q4_GU(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0);
+    else if (tg == GGML_TYPE_Q3_K) Q4_GU(GGML_TYPE_Q3_K, GGML_TYPE_Q8_0);
+    else if (tg == GGML_TYPE_Q2_K) Q4_GU(GGML_TYPE_Q2_K, GGML_TYPE_Q8_0);
+    else if (tg == GGML_TYPE_Q4_K) {
+        if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0);
+        else if (ts == GGML_TYPE_Q4_K) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K);
+        else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K);
+    }
     else { if (s8) Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
     if (tile_dn) {
         const dim3 grid(nt, E / 64);
 #define Q4_TILE(T_) k_q4_down_tile<T_><<<grid, 576, 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq, \
                                                              Sd.mat(0), Sd.L.rg_bytes, shq, out)
-        if (td == GGML_TYPE_Q5_K) Q4_TILE(GGML_TYPE_Q5_K);
+        if (td == GGML_TYPE_IQ4_XS) Q4_TILE(GGML_TYPE_IQ4_XS);
+        else if (td == GGML_TYPE_Q4_K) Q4_TILE(GGML_TYPE_Q4_K);
+        else if (td == GGML_TYPE_Q5_K) Q4_TILE(GGML_TYPE_Q5_K);
         else Q4_TILE(GGML_TYPE_Q6_K);
 #undef Q4_TILE
     }
     else if (e8) Q4_DN(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    else if (td == GGML_TYPE_IQ4_XS) Q4_DN(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0);
+    else if (td == GGML_TYPE_Q4_K) {
+        if (s8) Q4_DN(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0);
+        else Q4_DN(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K);
+    }
     else if (td == GGML_TYPE_Q5_K) { if (s8) Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K); }
 #undef Q4_GU

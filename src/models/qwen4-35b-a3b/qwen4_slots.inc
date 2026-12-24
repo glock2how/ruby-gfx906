@@ -278,6 +278,13 @@ static __device__ __forceinline__ void kq_sbw(const uint32_t (&w)[W], const int 
     if constexpr (T == GGML_TYPE_Q6_K) {
         acc += q6k_blk<W, 0>(w, yb, ys16);
         acc += q6k_blk<W, 210>(w, yb + 8 * 9, ys16 + 16);
+    } else if constexpr (T == GGML_TYPE_Q3_K) {
+        acc += q3k_blk<W, 0>(w, yb, ys16);
+        acc += q3k_blk<W, 110>(w, yb + 8 * 9, ys16 + 16);
+    } else if constexpr (T == GGML_TYPE_IQ4_XS) {
+        acc += iq4xs_blk<W, 0>(w, yb);
+    } else if constexpr (T == GGML_TYPE_Q2_K) {
+        acc += q2k_blk<W, 0>(w, yb, ys16);
     } else acc += q4k_blk<T, W, 0>(w, yb, ysum);
 }
 
@@ -396,12 +403,21 @@ __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg
     }
 }
 
-static void q4_gu_g(ggml_type tg, bool s8, const uint8_t * Wg, const uint8_t * Wu, size_t mat_bytes, size_t rg_bytes, const int * ids, int nz, int K,
+static void q4_gu_g(ggml_type tg, ggml_type ts, const uint8_t * Wg, const uint8_t * Wu, size_t mat_bytes, size_t rg_bytes, const int * ids, int nz, int K,
                     const block_q8_1 * y, const uint8_t * Sg, const uint8_t * Su, size_t srg_bytes, int F, block_q8_1 * hq, block_q8_1 * shq,
                     int nt, int sh, hipStream_t st) {
     const dim3 g(F / 64, nz + nt);
 #define Q4_GUG(TG_, TS_) k_q4_gu_g<TG_, TS_, 8><<<g, 512, 0, st>>>(Wg, Wu, mat_bytes, rg_bytes, ids, nz, K, y, Sg, Su, srg_bytes, F, hq, shq, nt, sh)
-    if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GUG(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GUG(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
-    else { if (s8) Q4_GUG(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GUG(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
+    if (tg == GGML_TYPE_IQ4_XS) Q4_GUG(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0);
+    else if (tg == GGML_TYPE_Q3_K) Q4_GUG(GGML_TYPE_Q3_K, GGML_TYPE_Q8_0);
+    else if (tg == GGML_TYPE_Q2_K) Q4_GUG(GGML_TYPE_Q2_K, GGML_TYPE_Q8_0);
+    else if (tg == GGML_TYPE_Q4_K) {
+        if (ts == GGML_TYPE_Q8_0) Q4_GUG(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0);
+        else if (ts == GGML_TYPE_Q4_K) Q4_GUG(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K);
+        else Q4_GUG(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K);
+    } else {
+        if (ts == GGML_TYPE_Q8_0) Q4_GUG(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0);
+        else Q4_GUG(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K);
+    }
 #undef Q4_GUG
 }
