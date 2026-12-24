@@ -913,12 +913,12 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre2(int nt, const block_q8_1 * 
 // busy). blockIdx.y: 0 alpha / beta, 1 the q / k vectors (a wave a vector: lane ln has channels ln and ln + 64, so the
 // l2norm sums are pre2's step 3 as they were), 2 / 3 the two halves of the v channels. Every output is pre2's sum in
 // pre2's order (bit-identical). The block holding token nt - 1 writes the new window of its channels.
-template <int SV, int TQ>
-__global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * __restrict__ xq, const uint8_t * __restrict__ wa,
-        const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
-        const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin, const float * __restrict__ cw, int KC, int key_dim,
-        float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps,
-        float * __restrict__ sout) {
+template <int SV, int TQ, int FMT = 0>
+__global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
+        const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
+        const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
+        const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ qs, float * __restrict__ ks,
+        float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout) {
     static_assert(SV == 128, "pre3: two 64-element halves a vector");
     const int t = threadIdx.x, wv = t / 64, ln = t % 64, tk0 = blockIdx.x * TQ, part = blockIdx.y;
     const int ntq = min(TQ, nt - tk0);
@@ -950,27 +950,66 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * 
             }
     };
     if (part == 0) {   // 1. alpha (d even) / beta (d odd) of head d / 2, every token of the block
-        for (int j = 0; j < ntq; ++j) {
-            const int tk = tk0 + j;
+        if constexpr (FMT == 0) {
+            for (int j = 0; j < ntq; ++j) {
+                const int tk = tk0 + j;
+                for (int d = wv; d < 2 * H; d += 4) {
+                    const int h = d / 2;
+                    float p = 0.0f;
+                    if (ln < nbE) {
+                        const uint8_t * w = (d & 1 ? wb : wa) + (int64_t) h * rowb + (int64_t) ln * 34;
+                        const block_q8_1 & xb = xq[(int64_t) tk * nbE + ln];
+                        __half_raw hr; hr.x = *(const uint16_t *) w;
+                        const float d8_0 = __half2float(__half(hr));
+                        int sumi = 0;
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+                        p = d8_0 * __low2float(xb.ds) * (float) sumi;
+                    }
+#pragma unroll
+                    for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+                    if (ln == 0) {
+                        float * g = gs + ((int64_t) tk * H + h) * 2;
+                        if (!(d & 1)) { const float x = p + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
+                        else g[1] = 1.0f / (1.0f + expf(-p));
+                    }
+                }
+            }
+        } else {   // BF16 (FMT 1) or F32 (FMT 2): read each weight pair once and reuse across all TQ tokens
+            const int E = 32 * nbE;
             for (int d = wv; d < 2 * H; d += 4) {
                 const int h = d / 2;
-                float p = 0.0f;
-                if (ln < nbE) {
-                    const uint8_t * w = (d & 1 ? wb : wa) + (int64_t) h * rowb + (int64_t) ln * 34;
-                    const block_q8_1 & xb = xq[(int64_t) tk * nbE + ln];
-                    __half_raw hr; hr.x = *(const uint16_t *) w;
-                    const float d8_0 = __half2float(__half(hr));
-                    int sumi = 0;
+                const uint8_t * w = (d & 1 ? wb : wa) + (int64_t) h * rowb;
+                float acc[TQ];
 #pragma unroll
-                    for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
-                    p = d8_0 * __low2float(xb.ds) * (float) sumi;
+                for (int j = 0; j < TQ; ++j) acc[j] = 0.0f;
+                for (int jj = 2 * ln; jj < E; jj += 128) {
+                    float w0, w1;
+                    if constexpr (FMT == 1) {
+                        const uint32_t u = *(const uint32_t *) (w + 2 * jj);
+                        w0 = __uint_as_float(u << 16); w1 = __uint_as_float(u & 0xFFFF0000u);
+                    } else {
+                        const float2 u = *(const float2 *) (w + 4 * jj);
+                        w0 = u.x; w1 = u.y;
+                    }
+#pragma unroll
+                    for (int j = 0; j < TQ; ++j) {
+                        if (j >= ntq) break;
+                        const float2 x2 = *(const float2 *) (xf + (int64_t) (tk0 + j) * E + jj);
+                        acc[j] += w0 * x2.x + w1 * x2.y;
+                    }
                 }
 #pragma unroll
-                for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
-                if (ln == 0) {
-                    float * g = gs + ((int64_t) tk * H + h) * 2;
-                    if (!(d & 1)) { const float x = p + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
-                    else g[1] = 1.0f / (1.0f + expf(-p));
+                for (int j = 0; j < TQ; ++j) {
+                    if (j >= ntq) break;
+                    float p = acc[j];
+#pragma unroll
+                    for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+                    if (ln == 0) {
+                        float * g = gs + ((int64_t) (tk0 + j) * H + h) * 2;
+                        if (!(d & 1)) { const float x = p + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
+                        else g[1] = 1.0f / (1.0f + expf(-p));
+                    }
                 }
             }
         }
@@ -1114,7 +1153,7 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
 #pragma unroll
         for (int u = 0; u < NKQ; ++u) { const int i = t + TB * u; lk[i / SV][i % SV] = rk[u]; lq[i / SV][i % SV] = rq[u]; }
         if (t < TC * CPP) lv[t / CPP][t % CPP] = rv;
-        if (t < 2 * TC) lg[t / 2][t % 2] = rg;
+        if (t < 2 * TC) lg[t / 2][t % 2] = (t & 1) ? rg : expf(rg);
         __syncthreads();
         if (c0 + TC < nt) fetch(c0 + TC);
         const int n = min(TC, nt - c0);
@@ -1122,7 +1161,7 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
             float k[RPL], q[RPL];
 #pragma unroll
             for (int r = 0; r < RPL; ++r) { k[r] = lk[tt][r * LPC + lc]; q[r] = lq[tt][r * LPC + lc]; }
-            const float v = lv[tt][t / LPC], eg = expf(lg[tt][0]), be = lg[tt][1];
+            const float v = lv[tt][t / LPC], eg = lg[tt][0], be = lg[tt][1];
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) kv += m[r] * k[r];
@@ -3768,12 +3807,15 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         float * qs = gpf_.as<float>(), * ks = qs + (size_t) nt * KD, * vs = ks + (size_t) nt * KD, * gs = vs + (size_t) nt * HS,
               * so = gs + (size_t) nt * H * 2;
         static const bool pre2 = !getenv("G9_GDN_PRE") || atoi(getenv("G9_GDN_PRE")) != 0;   // 0: a block a (head, token)
-        // G9_GDN_PRE3=0: pre2 (pre3: the conv window slides over 8 tokens a block; same sums)
+        // G9_GDN_PRE3=0: pre2 (pre3: the conv window slides over 8 tokens a block; Q8_0 + BF16/F32 alpha/beta)
         static const bool pre3 = !getenv("G9_GDN_PRE3") || atoi(getenv("G9_GDN_PRE3")) != 0;
-        if (pre2 && pre3 && fq8 && E / 32 <= 64 && c.ssm_conv <= 8)
-            k_gdn_pf_pre3<128, 8><<<dim3((nt + 7) / 8, 4), 256, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
+        static const bool pre3_bf = !getenv("G9_GDN_PRE3_BF") || atoi(getenv("G9_GDN_PRE3_BF")) != 0;
+        if (pre2 && pre3 && (fq8 || (pre3_bf && (fbf || ff32))) && E / 32 <= 64 && c.ssm_conv <= 8) {
+            auto * k3 = ff32 ? k_gdn_pf_pre3<128, 8, 2> : fbf ? k_gdn_pf_pre3<128, 8, 1> : k_gdn_pf_pre3<128, 8, 0>;
+            k3<<<dim3((nt + 7) / 8, 4), 256, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0),
                 E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
                 cs + pin * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
+        }
         else if (pre2 && fq8 && E / 32 <= 64)
             k_gdn_pf_pre2<128><<<nt, 256, (size_t) 2 * KD * sizeof(float), st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
                 E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
