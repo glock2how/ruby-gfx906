@@ -916,7 +916,7 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
-    static const int tq4_sel_fast = getenv("G9_QSA_TQ4_FAST") ? atoi(getenv("G9_QSA_TQ4_FAST")) : 1;
+    static const int tq4_sel_fast = getenv("G9_QSA_TQ4_FAST") ? atoi(getenv("G9_QSA_TQ4_FAST")) : 0;
     if (kv_type_ == KV_TQ4) {
         if (tq4_sel_fast >= 2) k_attn_sel<8, KV_TQ4, 2><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
                                                                              c.n_head_kv, rows, c.attn_scale, nh);
