@@ -61,6 +61,7 @@
 #include <thread>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -348,6 +349,11 @@ static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST
 static bool ink_gone() { static const bool on = !getenv("G9_INK_GONE") || atoi(getenv("G9_INK_GONE")) != 0; return on; }
 struct ReadGone : std::runtime_error { ReadGone() : std::runtime_error("client gone") {} };
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
+// G9_VISION_RESERVE_MB: what the reader gate subtracts above the projector file (default 512 MB).
+static size_t vision_reserve_extra() {
+    const char * e = getenv("G9_VISION_RESERVE_MB");
+    return e ? (size_t) std::max(0, atoi(e)) * ((size_t) 1 << 20) : ((size_t) 512 << 20);
+}
 static int chat_resume_min = 512;
 
 // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
@@ -1827,17 +1833,25 @@ private:
         if (!sched_ || S_.size() < 2 || m_->split() || m_->tsplit() || m_->pchunk() <= 0) return;
         // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
         if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
-        const size_t need = m_->reader_bytes(), fr = device_free_bytes();
+        const size_t fr = device_free_bytes();
+        // the reader shares the weights: it allocates only its own prefill buffers (measured 1.25 GB). G9_READER_NEED_MB
+        // sets what the gate asks for (default 1280 MB); G9_READER_GATE=strict also counts it against the free VRAM.
+        static const size_t need = (size_t) (getenv("G9_READER_NEED_MB")
+                ? std::max(0, atoi(getenv("G9_READER_NEED_MB"))) : 1280) << 20;
+        static const bool strict = getenv("G9_READER_GATE") && !strcmp(getenv("G9_READER_GATE"), "strict");
         // what decode still allocates after the warm-up is small (commit tables, a yield's buffers)
         static const size_t spare = (size_t) (getenv("G9_READER_SPARE_MB") ? std::max(0, atoi(getenv("G9_READER_SPARE_MB"))) : 384) << 20;
         rd_fr_ = fr;
-        if (fr < need + spare + vision_vram) {
+        if (strict ? (fr < need + spare + vision_vram) : (fr < spare + vision_vram)) {
             fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", (need + spare + vision_vram) / 1e9, fr / 1e9);
             return;
         }
         o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
         try { rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
         catch (const std::exception & e) { fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it: %s)\n", e.what()); rd_.reset(); return; }
+        { size_t fr2 = device_free_bytes();
+          fprintf(stderr, "g9-server: the reader took %.2f GB of VRAM (%.2f GB left free, gate asked %.2f)\n",
+                  (double) (rd_fr_ > fr2 ? rd_fr_ - fr2 : 0) / 1e9, fr2 / 1e9, need / 1e9); }
         if (rd_->pchunk() != m_->pchunk()) {   // other chunks would be other arithmetic
             fprintf(stderr, "g9-server: prompts are read in turns with decode (the reader's chunk would be %d tokens, not %d)\n", rd_->pchunk(), m_->pchunk());
             rd_.reset(); return;
@@ -3214,7 +3228,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mmproj") {
             mmproj = next();
             struct stat sb;
-            if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + ((size_t) 1 << 30);   // and its work buffers
+            if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + vision_reserve_extra();   // and its work buffers
         }
         else if (a == "--cards") cards_arg = next();
         else if (a == "--video-fps") video_def.fps = std::stof(next());
