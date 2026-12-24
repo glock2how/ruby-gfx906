@@ -226,6 +226,15 @@ __global__ void k_gated_norm(const float * __restrict__ x, const float * __restr
 //  3. l2norm q, k (k_l2norm formula); 4. the step (k_gdn_step math and lane order); 5. rms norm * w * silu(z)
 //     (k_gated_norm), written fp32 and q8_1 (ggml quantize math)
 // (the body of k_gdn_head's block h, also k_gdn_head_b's)
+// sum over a 16-lane DPP row with the xor 8, 4, 2, 1 butterfly's pairs and order (bit-identical to __shfl_xor)
+static __device__ __forceinline__ float row16_sum(float v) {
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x124, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x122, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x121, 0xF, 0xF, false));
+    return v;
+}
+
 template <int SV, int BF, bool PF>
 static __device__ __forceinline__ void gdn_head_body(int h, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf, const uint8_t * __restrict__ wa,
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
@@ -335,14 +344,12 @@ static __device__ __forceinline__ void gdn_head_body(int h, const block_q8_1 * _
             }
 #pragma unroll
             for (int r = 0; r < RPL; ++r) kv += m[r] * sk[r * LPC + lc];
-#pragma unroll
-            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+            kv = row16_sum(kv);
             const float delta = (sv[col] - eg * kv) * be;
             float at = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + sk[r * LPC + lc] * delta; at += m[r] * sq[r * LPC + lc]; }
-#pragma unroll
-            for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
+            at = row16_sum(at);
             if (lc == 0) so[col] = at * scale;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
@@ -1107,15 +1114,6 @@ __global__ void __launch_bounds__(512) k_gdn_pf_scan(int nt, float * __restrict_
     }
 }
 
-// sum over a 16-lane DPP row with the xor 8, 4, 2, 1 butterfly's pairs and order (bit-identical to __shfl_xor, which
-// is a ds_bpermute through LDS a step): row_ror 8 is xor 8; on 8-periodic values row_ror 4 is xor 4, and so on
-static __device__ __forceinline__ float row16_sum(float v) {
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x124, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x122, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x121, 0xF, 0xF, false));
-    return v;
-}
 
 // scan, split by value columns (ruby): a value column's recurrence only reads its own state row, so block (h, y) runs
 // columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
@@ -4434,14 +4432,11 @@ __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, int
     }
 }
 
-static __device__ __forceinline__ void topk2_ins(float v, int id, float & b1v, int & b1i, float & b2v, int & b2i) {
-    if (v > b1v || (v == b1v && id < b1i)) {
-        b2v = b1v; b2i = b1i;
-        b1v = v;   b1i = id;
-    } else if (v > b2v || (v == b2v && id < b2i)) {
-        b2v = v;   b2i = id;
-    }
-}
+#define topk2_ins(V_, I_, B1V_, B1I_, B2V_, B2I_) do { \
+    const float _v = (V_); const int _i = (I_); \
+    if (_v > (B1V_) || (_v == (B1V_) && _i < (B1I_))) { (B2V_) = (B1V_); (B2I_) = (B1I_); (B1V_) = _v; (B1I_) = _i; } \
+    else if (_v > (B2V_) || (_v == (B2V_) && _i < (B2I_))) { (B2V_) = _v; (B2I_) = _i; } \
+} while (0)
 
 // Vectorized float4 top-1 / top-2 pass 1: 256 threads x 16 floats (4 float4 loads) = 4096 floats/block, 1 barrier.
 template <int K>
@@ -4557,6 +4552,210 @@ __global__ void __launch_bounds__(64) k_topk_k2_p2(const float * __restrict__ x,
     }
 }
 
+#undef topk2_ins
+
+// Monotonic IEEE-754 float -> uint32 order key: normalizes -0.0f -> +0.0f so ties break by lower id; NaN -> 0 (< -inf).
+static __device__ __forceinline__ uint32_t topk_f2ord(float x) {
+    if (!(x == x)) return 0u;
+    if (x == 0.0f) x = 0.0f;
+    const uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+// 4-wave (256-thread) inclusive scan of thread values (0..4096) in a block; writes wave totals into wsum[4].
+static __device__ __forceinline__ int topk_scan256(int v, int * wsum) {
+    const int t = threadIdx.x, lane = t & 63, w = t >> 6;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (lane >= o) x += y; }
+    if (lane == 63) wsum[w] = x;
+    __syncthreads();
+    int off = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (i < w) off += wsum[i];
+    __syncthreads();
+    return x + off;
+}
+
+// Fast float4 3-pass radix top-K (3 <= K <= 64) pass 1: 256 threads x 16 floats = 4096 floats/block, 8 barriers (vs 192).
+// Preserves exact tie-breaking (lower id first) and emits winners in ascending id order per value class for pass 2.
+__global__ void __launch_bounds__(256) k_topk_k64_p1(const float * __restrict__ x, int64_t xs, int n, int K,
+                                                     float * __restrict__ ov, int * __restrict__ oi, int os) {
+    x  += blockIdx.y * xs;
+    ov += (size_t) blockIdx.y * os + (size_t) blockIdx.x * K;
+    oi += (size_t) blockIdx.y * os + (size_t) blockIdx.x * K;
+    __shared__ int hist[2048], wsum[4], sh_d, sh_above;
+    const int t = threadIdx.x, base = blockIdx.x * 4096;
+    uint32_t keys[16];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i0 = base + p * 1024 + t * 4;
+        if (i0 + 3 < n) {
+            const float4 f = *(const float4 *) (x + i0);
+            keys[4 * p + 0] = topk_f2ord(f.x);
+            keys[4 * p + 1] = topk_f2ord(f.y);
+            keys[4 * p + 2] = topk_f2ord(f.z);
+            keys[4 * p + 3] = topk_f2ord(f.w);
+        } else {
+            for (int j = 0; j < 4; ++j) keys[4 * p + j] = (i0 + j < n) ? topk_f2ord(x[i0 + j]) : 0u;
+        }
+    }
+    uint32_t prefix = 0u, mask = 0u;
+    int need = K;
+    for (int ps = 0; ps < 3; ++ps) {
+        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0, nb = ps == 2 ? 1024 : 2048, per = nb / 256;
+        for (int i = t; i < nb; i += 256) hist[i] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            if ((keys[k] & mask) == prefix) atomicAdd(&hist[(keys[k] >> sh) & (nb - 1)], 1);
+        }
+        __syncthreads();
+        int L = 0;
+        for (int i = 0; i < per; ++i) L += hist[nb - per * (t + 1) + i];
+        const int pin = topk_scan256(L, wsum), pex = pin - L;
+        if (pex < need && need <= pin) {
+            int c = pex;
+            for (int b = nb - per * t - 1; b >= nb - per * (t + 1); --b) {
+                if (c + hist[b] >= need) { sh_d = b; sh_above = c; break; }
+                c += hist[b];
+            }
+        }
+        __syncthreads();
+        const int d = sh_d;
+        need -= sh_above;
+        prefix |= (uint32_t) d << sh;
+        mask |= (uint32_t) (nb - 1) << sh;
+        __syncthreads();
+    }
+    // Collect all elements > prefix and the first `need` (lowest id) elements == prefix in ascending id order.
+    int obase = 0, ebase = 0;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i0 = base + p * 1024 + t * 4;
+        int ceq = 0, cgt = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t k = keys[4 * p + j];
+            if (k > prefix) ++cgt;
+            else if (k == prefix) ++ceq;
+        }
+        const int pin_eq = topk_scan256(ceq, wsum);
+        const int eq_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        int eq_off = ebase + pin_eq - ceq;
+        int ctake = cgt;
+        if (eq_off < need) ctake += min(ceq, need - eq_off);
+        const int pin_tk = topk_scan256(ctake, wsum);
+        const int tk_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        int wpos = obase + pin_tk - ctake;
+        if (ctake > 0) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t k = keys[4 * p + j];
+                bool take = (k > prefix);
+                if (!take && k == prefix) { take = (eq_off < need); ++eq_off; }
+                if (take) {
+                    const int id = i0 + j;
+                    ov[wpos] = id < n ? x[id] : -INFINITY;
+                    oi[wpos] = id < n ? id : 0x7fffffff;
+                    ++wpos;
+                }
+            }
+        }
+        obase += tk_tot;
+        ebase += eq_tot;
+    }
+}
+
+// Fast 3-pass radix top-K pass 2 + 0-barrier Wave64 bitonic sort (m <= 4096, 3 <= K <= 64).
+__global__ void __launch_bounds__(256) k_topk_k64_p2(const float * __restrict__ x, const int * __restrict__ xi, int m, int K,
+                                                     float * __restrict__ ov, int * __restrict__ oi) {
+    x  += (size_t) blockIdx.y * m;
+    xi += (size_t) blockIdx.y * m;
+    ov += (size_t) blockIdx.y * K;
+    oi += (size_t) blockIdx.y * K;
+    __shared__ int hist[2048], wsum[4], sh_d, sh_above;
+    __shared__ float wv[64];
+    __shared__ int   wi[64];
+    const int t = threadIdx.x;
+    uint32_t keys[16];
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        const int i = p * 256 + t;
+        keys[p] = (i < m && xi[i] != 0x7fffffff) ? topk_f2ord(x[i]) : 0u;
+    }
+    uint32_t prefix = 0u, mask = 0u;
+    int need = K;
+    for (int ps = 0; ps < 3; ++ps) {
+        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0, nb = ps == 2 ? 1024 : 2048, per = nb / 256;
+        for (int i = t; i < nb; i += 256) hist[i] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            if (p * 256 + t < m && (keys[p] & mask) == prefix) atomicAdd(&hist[(keys[p] >> sh) & (nb - 1)], 1);
+        }
+        __syncthreads();
+        int L = 0;
+        for (int i = 0; i < per; ++i) L += hist[nb - per * (t + 1) + i];
+        const int pin = topk_scan256(L, wsum), pex = pin - L;
+        if (pex < need && need <= pin) {
+            int c = pex;
+            for (int b = nb - per * t - 1; b >= nb - per * (t + 1); --b) {
+                if (c + hist[b] >= need) { sh_d = b; sh_above = c; break; }
+                c += hist[b];
+            }
+        }
+        __syncthreads();
+        const int d = sh_d;
+        need -= sh_above;
+        prefix |= (uint32_t) d << sh;
+        mask |= (uint32_t) (nb - 1) << sh;
+        __syncthreads();
+    }
+    // Elements with key == prefix arrive in strictly ascending id order from pass 1.
+    int obase = 0, ebase = 0;
+    for (int p = 0; p < 16 && p * 256 < m; ++p) {
+        const int i = p * 256 + t;
+        const bool in = i < m;
+        const uint32_t k = keys[p];
+        const bool gt = in && k > prefix;
+        const bool eq = in && k == prefix;
+        const int pin_eq = topk_scan256(eq ? 1 : 0, wsum);
+        const int eq_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const bool take = gt || (eq && (ebase + pin_eq - 1) < need);
+        const int pin_tk = topk_scan256(take ? 1 : 0, wsum);
+        const int tk_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        if (take) {
+            const int wp = obase + pin_tk - 1;
+            wv[wp] = xi[i] != 0x7fffffff ? x[i] : -INFINITY;
+            wi[wp] = xi[i];
+        }
+        obase += tk_tot;
+        ebase += eq_tot;
+    }
+    __syncthreads();
+    // Single-wave 64-element bitonic sort in registers (0 barriers): descending by value, ascending by id.
+    if (t < 64) {
+        float bv = t < obase ? wv[t] : -INFINITY;
+        int   bi = t < obase ? wi[t] : 0x7fffffff;
+#pragma unroll
+        for (int k = 2; k <= 64; k <<= 1) {
+            const bool dir = (t & k) == 0;
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const float pv = __shfl_xor(bv, j, 64);
+                const int   pi = __shfl_xor(bi, j, 64);
+                const bool want_better = ((t & j) == 0) == dir;
+                const bool p_better = pv > bv || (pv == bv && pi < bi);
+                if (want_better ? p_better : (!p_better && (pv != bv || pi != bi))) {
+                    bv = pv; bi = pi;
+                }
+            }
+        }
+        if (t < K) { ov[t] = bv; oi[t] = bi; }
+    }
+}
+
 void Qwen35::topk_to_host(int K, int32_t * ids, float * vals) { topk_rows(logits_.as<float>(), 0, 1, K, ids, vals); }
 
 // row split: two halves' top-K tables (topk_enqueue's layout, rows' own indices) -> the whole rows' (the larger value first, the lower id on ties)
@@ -4596,14 +4795,20 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
     float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
     static const bool fast_tk = !getenv("G9_TOPK_FAST") || atoi(getenv("G9_TOPK_FAST")) != 0;
-    if (fast_tk && K <= 2 && ((uintptr_t) src & 15) == 0 && (stride & 3) == 0) {
-        if (K == 1) k_topk_k2_p1<1><<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, cv, ci, m);
-        else        k_topk_k2_p1<2><<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, cv, ci, m);
+    if (fast_tk && ((uintptr_t) src & 15) == 0 && (stride & 3) == 0 && (K <= 2 || (K <= 64 && m <= 4096))) {
         float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
         const bool direct = tk_mapped_ && host == tk_host_;
         if (direct) { fv = tk_mapped_; fi = (int *) (tk_mapped_ + 512); }
-        if (K == 1) k_topk_k2_p2<1><<<dim3(1, nrows), 64, 0, st_>>>(cv, ci, m, fv, fi);
-        else        k_topk_k2_p2<2><<<dim3(1, nrows), 64, 0, st_>>>(cv, ci, m, fv, fi);
+        if (K == 1) {
+            k_topk_k2_p1<1><<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, cv, ci, m);
+            k_topk_k2_p2<1><<<dim3(1, nrows), 64, 0, st_>>>(cv, ci, m, fv, fi);
+        } else if (K == 2) {
+            k_topk_k2_p1<2><<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, cv, ci, m);
+            k_topk_k2_p2<2><<<dim3(1, nrows), 64, 0, st_>>>(cv, ci, m, fv, fi);
+        } else {
+            k_topk_k64_p1<<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, K, cv, ci, m);
+            k_topk_k64_p2<<<dim3(1, nrows), 256, 0, st_>>>(cv, ci, m, K, fv, fi);
+        }
         if (direct) return;
         G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
         G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));

@@ -510,6 +510,7 @@ int main(int argc, char ** argv) {
         std::vector<float> row(V), all((size_t) toks.size() * V);
         for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
         m.reset();
+        if (depth > 0) m.bench_depth(depth);
         m.prefill(toks.data(), (int) toks.size(), false, all.data());
         return check_pf(la, all, V);
     }
@@ -518,6 +519,7 @@ int main(int argc, char ** argv) {
         std::vector<float> row(V);
         for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
         m.reset();
+        if (depth > 0) m.bench_depth(depth);
         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
         while (s < toks.size()) {
             const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // 8, 7, .. 2, 8, ..

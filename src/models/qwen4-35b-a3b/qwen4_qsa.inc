@@ -220,16 +220,41 @@ __global__ void __launch_bounds__(1024) k_qsa_topk(const float * __restrict__ sc
 // chunk, query). Cell c of the list: entry c / 4 (a picked block, or the tail block for its first ntail cells), member
 // c % 4. Row of block id: map null (in VRAM): id; else (host KV) id >= hcb: the ring (id % Wb), else the cache slot Wb +
 // map[id]. Partials [chunk][rows][HD] + m / l, rows = queries x n_head (k_attn_combine's layout).
-template <int G, int KV_MODE>
+template <int G, int KV_MODE, bool TQ4_FAST = false>
 __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
         const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
         float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
     constexpr int HD = 256, RB = KV_MODE == KV_TQ4 ? TQ4_RB : (KV_MODE == KV_Q8 ? 16 + HD : 2 * HD);
-    __shared__ float qs[G][HD], sc[G][32], ml[G][2];
+    __shared__ float qs[(KV_MODE == KV_TQ4 && TQ4_FAST) ? 4 : G][HD], sc[G][32], ml[G][2];
+    __shared__ int qq8[(KV_MODE == KV_TQ4 && TQ4_FAST) ? G : 1][(KV_MODE == KV_TQ4 && TQ4_FAST) ? 64 : 1];
+    __shared__ float qd[(KV_MODE == KV_TQ4 && TQ4_FAST) ? G : 1][(KV_MODE == KV_TQ4 && TQ4_FAST) ? 8 : 1];
     __shared__ int prow[32];
     const int kvh = blockIdx.x, ch = blockIdx.y, qq = blockIdx.z, t = threadIdx.x, key = t >> 3, part8 = t & 7;
     const float * qp = q + (int64_t) qq * n_head * HD;
-    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + i];
+    if constexpr (KV_MODE == KV_TQ4 && TQ4_FAST) {
+        // Quantize G=8 heads x 256 dims to Q8_0 in LDS (512 float4s across 256 threads = 2 iters, 8 lanes per 32-dim block).
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx = pass * 256 + t;
+            const int h = idx >> 6, g4 = idx & 63;
+            const float4 xv = ((const float4 *) (qp + (kvh * G + h) * HD))[g4];
+            float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 64));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 64));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 64));
+            const float d = amax * (1.0f / 127.0f);
+            const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+            auto q8c = [](float x) -> uint32_t {
+                int v = (int) rintf(x);
+                v = v < -127 ? -127 : (v > 127 ? 127 : v);
+                return (uint32_t) (int8_t) v & 0xFFu;
+            };
+            qq8[h][g4] = (int) (q8c(xv.x * id) | (q8c(xv.y * id) << 8) | (q8c(xv.z * id) << 16) | (q8c(xv.w * id) << 24));
+            if ((g4 & 7) == 0) qd[h][g4 >> 3] = d;
+        }
+    } else {
+        for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + i];
+    }
     if (t < 32) {
         const int * ls = sel + (int64_t) qq * ldsel;
         const int nf = ls[KB], c = ch * 32 + t, e = c >> 2, r = c & 3;
@@ -284,6 +309,29 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
             }
 #pragma unroll
             for (int h = 0; h < G; ++h) s[h] += ps[h] * dd[u];
+        }
+    } else if constexpr (TQ4_FAST) {
+        const uint2 * kq = (const uint2 *) (kr + 8);
+        const uint2 kw[2] = {kq[part8], kq[part8 + 8]};
+        const __half * ks = (const __half *) kr;
+        const float dd[2] = {__half2float(ks[part8 >> 2]), __half2float(ks[2 + (part8 >> 2)])};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int p0 = tq4_lut4_i8(kw[u].x & 0x0F0F0F0Fu);
+            const int p1 = tq4_lut4_i8((kw[u].x >> 4) & 0x0F0F0F0Fu);
+            const int p2 = tq4_lut4_i8(kw[u].y & 0x0F0F0F0Fu);
+            const int p3 = tq4_lut4_i8((kw[u].y >> 4) & 0x0F0F0F0Fu);
+            const int g0 = 32 * u + 4 * part8, b32 = 4 * u + (part8 >> 1);
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const int4 yv = *(const int4 *) &qq8[h][g0];
+                int dot = 0;
+                dot = __builtin_amdgcn_sdot4(yv.x, p0, dot, false);
+                dot = __builtin_amdgcn_sdot4(yv.y, p1, dot, false);
+                dot = __builtin_amdgcn_sdot4(yv.z, p2, dot, false);
+                dot = __builtin_amdgcn_sdot4(yv.w, p3, dot, false);
+                s[h] = fmaf((float) dot, dd[u] * qd[h][b32], s[h]);
+            }
         }
     } else {
         const uint2 * kq = (const uint2 *) (kr + 8);
@@ -364,6 +412,53 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
 #pragma unroll
             for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
         }
+    } else if constexpr (TQ4_FAST) {
+        // 4 waves split the 32 keys (8 keys/wave); each lane owns 4 contiguous dims (coalesced 32-bit nibble load + 1 v_perm_b32).
+        const int wave = t >> 6, lane = t & 63;
+        const int wu = lane >> 1, nhi = (lane & 1) << 2, sb = lane >> 4;
+        float acc4[G][4];
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc4[h][0] = acc4[h][1] = acc4[h][2] = acc4[h][3] = 0.0f;
+        const int kbase = wave * 8;
+#pragma unroll 1
+        for (int kk = 0; kk < 8; kk += 2) {
+            const uint8_t * vr0 = V + (int64_t) max(prow[kbase + kk], 0) * rs + kvh * RB;
+            const uint8_t * vr1 = V + (int64_t) max(prow[kbase + kk + 1], 0) * rs + kvh * RB;
+            const uint32_t w0 = ((const uint32_t *) (vr0 + 8))[wu];
+            const float    s0 = __half2float(((const __half *) vr0)[sb]);
+            const uint32_t w1 = ((const uint32_t *) (vr1 + 8))[wu];
+            const float    s1 = __half2float(((const __half *) vr1)[sb]);
+            const uint32_t q0 = (uint32_t) tq4_lut4_i8((w0 >> nhi) & 0x0F0F0F0Fu);
+            const uint32_t q1 = (uint32_t) tq4_lut4_i8((w1 >> nhi) & 0x0F0F0F0Fu);
+            const float f00 = s0 * (float) (int8_t) (q0 & 0xFFu), f01 = s0 * (float) (int8_t) ((q0 >> 8) & 0xFFu);
+            const float f02 = s0 * (float) (int8_t) ((q0 >> 16) & 0xFFu), f03 = s0 * (float) (int8_t) (q0 >> 24);
+            const float f10 = s1 * (float) (int8_t) (q1 & 0xFFu), f11 = s1 * (float) (int8_t) ((q1 >> 8) & 0xFFu);
+            const float f12 = s1 * (float) (int8_t) ((q1 >> 16) & 0xFFu), f13 = s1 * (float) (int8_t) (q1 >> 24);
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float sw0 = sc[h][kbase + kk], sw1 = sc[h][kbase + kk + 1];
+                acc4[h][0] = fmaf(sw1, f10, fmaf(sw0, f00, acc4[h][0]));
+                acc4[h][1] = fmaf(sw1, f11, fmaf(sw0, f01, acc4[h][1]));
+                acc4[h][2] = fmaf(sw1, f12, fmaf(sw0, f02, acc4[h][2]));
+                acc4[h][3] = fmaf(sw1, f13, fmaf(sw0, f03, acc4[h][3]));
+            }
+        }
+        const int nch = gridDim.y;
+        float * pa = part + (int64_t) ch * rows * HD;
+        float * pm = part + (int64_t) nch * rows * HD + (int64_t) ch * rows * 2;
+        const int r0 = qq * n_head + kvh * G;
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            qs[wave][4 * lane + 0] = acc4[h][0];
+            qs[wave][4 * lane + 1] = acc4[h][1];
+            qs[wave][4 * lane + 2] = acc4[h][2];
+            qs[wave][4 * lane + 3] = acc4[h][3];
+            __syncthreads();
+            pa[(int64_t) (r0 + h) * HD + t] = (qs[0][t] + qs[1][t]) + (qs[2][t] + qs[3][t]);
+            __syncthreads();
+        }
+        if (t < G) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
+        return;
     } else {
         uint8_t vn[32]; __half vs[32];
 #pragma unroll
@@ -818,8 +913,13 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
-    if (kv_type_ == KV_TQ4) k_attn_sel<8, KV_TQ4><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
-                                                                       c.n_head_kv, rows, c.attn_scale, nh);
+    static const bool tq4_sel_fast = !getenv("G9_QSA_TQ4_FAST") || atoi(getenv("G9_QSA_TQ4_FAST")) != 0;
+    if (kv_type_ == KV_TQ4) {
+        if (tq4_sel_fast) k_attn_sel<8, KV_TQ4, true><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
+                                                                           c.n_head_kv, rows, c.attn_scale, nh);
+        else k_attn_sel<8, KV_TQ4, false><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
+                                                               c.n_head_kv, rows, c.attn_scale, nh);
+    }
     else if (kvq8_) k_attn_sel<8, KV_Q8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
                                                               c.n_head_kv, rows, c.attn_scale, nh);
     else k_attn_sel<8, KV_F16><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),

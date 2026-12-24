@@ -513,7 +513,7 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool run_lm
                             ((n_past_ & 1) << 7) | ((card_shared ? 1 : 0) << 8) | ((is_qsa ? 1 : 0) << 9) |
                             ((q4_pool_pos_.p ? 1 : 0) << 10) | ((hcc_ & 15) << 11) | (bucket << 15);
         const uint64_t gkey = DGraphs::key(nt, variant);
-        if (dg_.captures() >= 32 && !dg_.has(gkey)) dg_.invalidate();
+        if (dg_.captures() >= 64 && !dg_.has(gkey)) dg_.invalidate();
         gpos_dev_ = (const int *) d_gpos_.p;
         q8_src_ = nullptr;
         const int hinj_save = hinj_p_;
@@ -742,6 +742,98 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
     if (pos0 + n > lim && !qsa_dense_ && !qsa_on_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
+    const bool is_qsa = qsa_on_ && pos0 >= lim;
+    static const bool mg_on = (!getenv("G9_MTP_GRAPH") || atoi(getenv("G9_MTP_GRAPH")) != 0) &&
+                              !getenv("G9_MOE_STAT") && !getenv("G9_R5_CHECK");
+    const bool use_mtp_graph = mg_on && DGraphs::enabled() && want_logits && kv_type_ == KV_TQ4 &&
+                               !parts_ && !prof_lm && !split_ && !comm_ && !rs_ && !img_pos_ && !kvh_ && !o_.reader &&
+                               !attn_old_ && !g_q4_slots && n >= 1 && n <= 5 && q4_r8_on() &&
+                               c.n_head == 16 && c.n_head_kv == 2 && c.head_dim == 256 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
+                               M(L(il, "attn_output.weight")).quant() &&
+                               (is_qsa || (pos0 + n <= lim && pos0 + n <= attn_nch() * 32));
+    if (use_mtp_graph) {
+        float * pin = q4_stage(0, n);
+        if (pin) {
+            static const int logged = fprintf(stderr, "qwen4: G9_MTP_GRAPH=1 active (HIP Graph for blk.%d + draft_head)\n", il);
+            (void) logged;
+            memcpy(pin, embd, (size_t) n * E * 4);
+            G9_CK(hipMemcpyAsync(mtpe_.p, pin, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+            G9_CK(hipEventRecord(pin_ev_, st_));
+            int htag = 3;
+            const float * hp = h;
+            if (h == mtph_.as<float>()) htag = 0;
+            else if (h == hbuf_.as<float>()) htag = 1;
+            else if (h == hpend_.as<float>()) htag = 2;
+            else {
+                G9_CK(hipMemcpyAsync(hcat_.p, h, (size_t) n * HW * 4, hipMemcpyDeviceToDevice, st_));
+                hp = hcat_.as<float>();
+            }
+            q4_record_pool_positions(pos0, n);
+            if (!d_gpos_.p) d_gpos_.alloc(16);
+            k_q4_set_gpos<<<1, 1, 0, st_>>>((int *) d_gpos_.p, pos0, pos_off_);
+            int bucket = 0;
+            if (is_qsa) {
+                const int nbm_raw = (pos0 + n) / c.idx_pool;
+                bucket = std::max(1, (nbm_raw + 1023) / 1024);
+                gpos_nbm_ = bucket * 1024;
+                gpos_nch_ = 0;
+            } else {
+                bucket = std::max(1, (pos0 + n + 255) / 256);
+                gpos_nch_ = bucket * 8;
+                gpos_nbm_ = 0;
+            }
+            const DevMat & Wo = M(q4_lm(f_));
+            const bool red_v = mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1;
+            DevMat Wr = Wo;
+            if (red_v) {
+                if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
+                else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
+                mtp_nlog_ = (int) Wr.L.N;
+            } else {
+                mtp_nlog_ = (int) Wo.L.N;
+            }
+            const int hcv_val = q4_hc_cv();
+            const uint32_t mhi = 0x80000000u | ((uint32_t) (n & 7) << 24) | ((uint32_t) mtp_nlog_ & 0xFFFFFFu);
+            const uint32_t mlo = (uint32_t) ((htag & 3) | ((slot_ & 15) << 2) | ((hinj_p_ & 1) << 6) |
+                                             ((card_shared ? 1 : 0) << 7) | ((is_qsa ? 1 : 0) << 8) |
+                                             ((q4_pool_pos_.p ? 1 : 0) << 9) | ((hcv_val & 15) << 10) | (bucket << 14));
+            const uint64_t mkey = ((uint64_t) mhi << 32) | (uint64_t) mlo;
+            if (dg_.captures() >= 64 && !dg_.has(mkey)) dg_.invalidate();
+            const std::string nx = "blk." + std::to_string(il) + ".nextn.";
+            int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
+            gpos_dev_ = (const int *) d_gpos_.p;
+            q8_src_ = nullptr;
+            const int hinj_save = hinj_p_;
+            dg_.launch(mkey, st_, [&] {
+                k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), hp, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
+                const int ehc = mv_cols_;
+                for (int r = 0; r < NC; r += ehc)
+                    mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(ehc, NC - r));
+                HcCols hcv(hcc_, hcv_val);
+                hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
+                layer_attn(il, pos4, n, pos0);
+                hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
+                layer_moe(il, n);
+                float * hl = hres_.as<float>() + (size_t) (n - 1) * HW;
+                static const bool last_only = !getenv("G9_DIRECT_COMBO") || atoi(getenv("G9_DIRECT_COMBO"));
+                if (last_only) {
+                    k_hc_post_last<<<dim3((E + 255) / 256, c.hc), 256, 0, st_>>>(
+                        hl, t_.as<float>() + (size_t) (n - 1) * E, q4_inj() + (size_t) (n - 1) * c.hc, mtph_.as<float>(), E);
+                    hl = mtph_.as<float>();
+                } else {
+                    hc_post(n);
+                    G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+                }
+                hc_pre(nx + "hc_head_", hl, 1, false);
+                if (red_v) mvq(Wr, mtplog_.as<float>());
+                else mv(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), 1);
+            });
+            gpos_dev_ = nullptr;
+            q8_src_ = nullptr;
+            hinj_p_ = hinj_save;
+            return mtplog_.as<float>();
+        }
+    }
     mtp_upload(embd, n);
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     h = rs_mtp_h(h, (size_t) n * HW);   // rs_mtp.inc: ts_h, or this rank's own copy
@@ -907,10 +999,15 @@ bool Qwen35::q4_moe(int il, int nt) {
     const bool s8 = ts == GGML_TYPE_Q8_0;
     // q4-slotsmax: decode_batch B > 1 reads each expert's gate / up rows once for all its tokens (k_q4_gu_g, qwen4_slots.inc);
     // G9_GU_G = shared-expert tokens a block (default 2), 0: k_q4_gu
-    static const int gug = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : 2;
+    static const int gug_env = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : -1;
+    const int gug = gug_env >= 0 ? gug_env : ((tg == GGML_TYPE_IQ4_XS && s8 && nt <= 5) ? nt : 2);
     static const int gmin_env = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : -1;
-    // IQ4_XS + Q8_0 shared expert: spill-free k_q4_gu_g<IQ4_XS, Q8_0, 5> deduplicates routed experts from nt=4 (+30 tok/s at MTP=3).
-    const int gmin = gmin_env >= 0 ? gmin_env : ((tg == GGML_TYPE_IQ4_XS && s8) ? 4 : 8);
+    // IQ4_XS + Q8_0 shared expert: LUT-hoisted spill-free k_q4_gu_g<IQ4_XS, Q8_0, 5> deduplicates routed experts + shared expert.
+    const int gmin = gmin_env >= 0 ? gmin_env : ((tg == GGML_TYPE_IQ4_XS && s8) ? 2 : 8);
+    // G9_DOWN_G (default 1): deduplicated + LUT-hoisted IQ4_XS down + single-read Q8_0 shared expert for nt=2..5.
+    static const bool down_g_on = !getenv("G9_DOWN_G") || atoi(getenv("G9_DOWN_G")) != 0;
+    const bool down_g = down_g_on && td == GGML_TYPE_IQ4_XS && s8 && !e8 && nt >= 2 && nt <= 5 && il < c.n_layer &&
+                        !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
     // G9_R3_MOE: 1 both, 2 paired GU only, 3 tiled down only. Keep explicit
     // grouped GU choices. The Q8_0 draft layer is excluded.
     static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;
@@ -949,7 +1046,12 @@ bool Qwen35::q4_moe(int il, int nt) {
         else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K);
     }
     else { if (s8) Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
-    if (tile_dn) {
+    if (down_g) {
+        static const int logged = fprintf(stderr, "qwen4: G9_DOWN_G=1 active (deduplicated LUT-hoisted IQ4_XS down, first nt=%d)\n", nt);
+        (void) logged;
+        q4_down_g(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, nz, hq, Sd.mat(0), Sd.L.rg_bytes, shq,
+                  mdn_.as<float>(), msh_.as<float>(), out, nt, st_);
+    } else if (tile_dn) {
         const dim3 grid(nt, E / 64);
 #define Q4_TILE(T_) k_q4_down_tile<T_><<<grid, 576, 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq, \
                                                              Sd.mat(0), Sd.L.rg_bytes, shq, out)

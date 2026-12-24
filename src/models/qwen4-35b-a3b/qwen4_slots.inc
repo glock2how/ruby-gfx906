@@ -288,6 +288,41 @@ static __device__ __forceinline__ void kq_sbw(const uint32_t (&w)[W], const int 
     } else acc += q4k_blk<T, W, 0>(w, yb, ysum);
 }
 
+// LUT-hoisted multi-token IQ4_XS superblock: decodes q4_iq4nl_lut and 6-bit scales ONCE per sub-block
+// and dots against all n <= NTM tokens sharing this expert (bit-identical to calling iq4xs_blk per token).
+template <int NTM>
+static __device__ __forceinline__ void iq4xs_blk_n(const uint32_t (&w)[34], const int * __restrict__ yi,
+                                                   int sb_blk, int NB, int n, float (&acc)[NTM]) {
+    const uint32_t w0 = w[0], sl = w[1];
+    const float dw = q8_h2f(w0 & 0xFFFFu);
+    const uint32_t sh = w0 >> 16;
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        int qlo[4], qhi[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = w[2 + 4 * ib + j];
+            qlo[j] = q4_iq4nl_lut(q);
+            qhi[j] = q4_iq4nl_lut(q >> 4);
+        }
+        const int ls = (int) ((sl >> (4 * ib)) & 0xFu) | (int) (((sh >> (2 * ib)) & 3u) << 4);
+        const int lsc = ls - 32;
+#pragma unroll
+        for (int t = 0; t < NTM; ++t) {
+            if (t >= n) break;
+            const int * yb = yi + (t * NB + sb_blk + ib) * 9;
+            int sumi = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sumi = __builtin_amdgcn_sdot4(qlo[j], yb[1 + j], sumi, false);
+                sumi = __builtin_amdgcn_sdot4(qhi[j], yb[5 + j], sumi, false);
+            }
+            sumi *= lsc;
+            acc[t] += dw * q8_h2f((uint32_t) yb[0] & 0xFFFFu) * (float) sumi;
+        }
+    }
+}
+
 template <ggml_type TG, ggml_type TS, int NTM>
 __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, size_t mat_bytes, size_t rg_bytes,
         const int * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
@@ -339,18 +374,26 @@ __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg
         for (int sb = wave; sb < NSB; sb += 8) {
             uint32_t w[W];   // gate then up: one word array live (each row's sums unchanged)
             v4_words<W>(Wg + off + (size_t) sb * W * 256, lane, w);
+            if constexpr (TG == GGML_TYPE_IQ4_XS) {
+                iq4xs_blk_n<NTM>(w, yi, sb * 8, NB, n, ag);
+            } else {
 #pragma unroll
-            for (int j = 0; j < NTM; ++j) {
-                if (j >= n) break;
-                const int b0 = j * NB + sb * 8 * G;
-                kq_sbw<TG, W>(w, yi + b0 * 9, ysum + b0, ys16 + 2 * j * NB + sb * 16 * G, ag[j]);
+                for (int j = 0; j < NTM; ++j) {
+                    if (j >= n) break;
+                    const int b0 = j * NB + sb * 8 * G;
+                    kq_sbw<TG, W>(w, yi + b0 * 9, ysum + b0, ys16 + 2 * j * NB + sb * 16 * G, ag[j]);
+                }
             }
             v4_words<W>(Wu + off + (size_t) sb * W * 256, lane, w);
+            if constexpr (TG == GGML_TYPE_IQ4_XS) {
+                iq4xs_blk_n<NTM>(w, yi, sb * 8, NB, n, au);
+            } else {
 #pragma unroll
-            for (int j = 0; j < NTM; ++j) {
-                if (j >= n) break;
-                const int b0 = j * NB + sb * 8 * G;
-                kq_sbw<TG, W>(w, yi + b0 * 9, ysum + b0, ys16 + 2 * j * NB + sb * 16 * G, au[j]);
+                for (int j = 0; j < NTM; ++j) {
+                    if (j >= n) break;
+                    const int b0 = j * NB + sb * 8 * G;
+                    kq_sbw<TG, W>(w, yi + b0 * 9, ysum + b0, ys16 + 2 * j * NB + sb * 16 * G, au[j]);
+                }
             }
         }
     } else if constexpr (TS != GGML_TYPE_Q8_0) {
@@ -426,4 +469,85 @@ static void q4_gu_g(ggml_type tg, ggml_type ts, const uint8_t * Wg, const uint8_
         else Q4_GUG(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K);
     }
 #undef Q4_GUG
+}
+
+// Deduplicated + LUT-hoisted IQ4_XS down + single-read Q8_0 shared expert for nt = 2..NTM (E=2048, F=512).
+// Grid (E / 64 = 32, nz + 1), block 128 (2 waves: wave 0 = sb 0, wave 1 = sb 1 for IQ4_XS).
+// Writes per-slot outputs into preallocated L2-resident mdn_ / msh_; k_q4_down_sum combines in exact order.
+template <int NTM>
+__global__ void __launch_bounds__(128) k_q4_down_ug(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes,
+        const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd,
+        size_t srg_bytes, const block_q8_1 * __restrict__ shq, float * __restrict__ mdn, float * __restrict__ msh, int nt) {
+    constexpr int NB = 512 / 32;   // 16 q8_1 blocks per F=512 row
+    const int r = blockIdx.x, z = blockIdx.y;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const bool shx = z == nz;
+    const int e = shx ? -1 : ids[z];
+    if (!shx) {
+        for (int q = 0; q < z; ++q) if (ids[q] == e) return;   // deduplicate: first occurrence owns all matching slots
+    }
+    __shared__ int lst[NTM], nl;
+    __shared__ int yi[NTM * NB * 9];
+    __shared__ float rsh[2][64];
+    if (tid == 0) {
+        int n = 0;
+        if (shx) { for (int t = 0; t < nt && n < NTM; ++t) lst[n++] = t; }
+        else for (int q = z; q < nz && n < NTM; ++q) if (ids[q] == e) lst[n++] = q;
+        nl = n;
+    }
+    __syncthreads();
+    const int n = nl;
+    const int * src = (const int *) (shx ? shq : hq);
+    for (int i = tid; i < n * NB * 9; i += 128) {
+        const int j = i / (NB * 9), rem = i % (NB * 9);
+        yi[i] = src[(int64_t) lst[j] * (NB * 9) + rem];
+    }
+    __syncthreads();
+    float acc[NTM];
+#pragma unroll
+    for (int j = 0; j < NTM; ++j) acc[j] = 0.0f;
+    if (!shx) {
+        const size_t off = (size_t) e * mat_bytes + (size_t) r * rg_bytes + (size_t) wave * 34 * 256;
+        uint32_t w[34];
+        v4_words<34>(Wd + off, lane, w);
+        iq4xs_blk_n<NTM>(w, yi, wave * 8, NB, n, acc);
+    } else if (wave == 0) {
+        // Wave 0 accumulates all 8 Q8_0 superblocks in exact sequential order (bit-identical to k_q4_down).
+        const size_t off = (size_t) r * srg_bytes;
+        for (int sb = 0; sb < 512 / 64; ++sb) {
+            uint32_t w[17];
+            q8v4_load(Sd + off + (size_t) sb * 17 * 256, lane, w);
+#pragma unroll
+            for (int j = 0; j < NTM; ++j) {
+                if (j >= n) break;
+                q8v4_dot(w, yi + (j * NB + sb * 2) * 9, acc[j]);
+            }
+        }
+    }
+    float * dst = shx ? msh : mdn;
+#pragma unroll
+    for (int j = 0; j < NTM; ++j) {
+        if (j >= n) break;
+        rsh[wave][lane] = acc[j];
+        __syncthreads();
+        if (wave == 0) dst[(int64_t) lst[j] * Q4_E + r * 64 + lane] = rsh[0][lane] + rsh[1][lane];
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(64) k_q4_down_sum(const float * __restrict__ mdn, const float * __restrict__ msh,
+        const float * __restrict__ wts, const float * __restrict__ sg, float * __restrict__ out) {
+    const int r = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
+    const int col = r * 64 + lane;
+    float s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s += wts[8 * t + j] * mdn[(int64_t) (8 * t + j) * Q4_E + col];
+    out[(int64_t) t * Q4_E + col] = s + msh[(int64_t) t * Q4_E + col] * sg[t];
+}
+
+static void q4_down_g(const uint8_t * Wd, size_t mat_bytes, size_t rg_bytes, const int * ids, const float * wts,
+        const float * sg, int nz, const block_q8_1 * hq, const uint8_t * Sd, size_t srg_bytes,
+        const block_q8_1 * shq, float * mdn, float * msh, float * out, int nt, hipStream_t st) {
+    k_q4_down_ug<5><<<dim3(Q4_E / 64, nz + 1), 128, 0, st>>>(Wd, mat_bytes, rg_bytes, ids, nz, hq, Sd, srg_bytes, shq, mdn, msh, nt);
+    k_q4_down_sum<<<dim3(Q4_E / 64, nt), 64, 0, st>>>(mdn, msh, wts, sg, out);
 }
