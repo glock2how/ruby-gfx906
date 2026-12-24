@@ -10,6 +10,9 @@ to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-an
 Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache. Replies written at the same time use MTP or
 batched steps, whichever is faster. One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
 
+Since 2.2.2, UD-Q4_K_XL and UD-Q5_K_XL use a set of [faster decode kernels](../../docs/env.md#faster-qwen4-kernels) on one card.
+`G9_FAST=0` turns them off. The tables below were measured before that. [2.2.2 tests](../../bench/2.2.2.md#faster-qwen4-by-default)
+
 The server warms itself up at load (a second or two), so the first request is as fast as the rest.
 `G9_WARMUP=0` skips it.
 
@@ -31,7 +34,8 @@ to a junction of 40 C or less before every run), build 3a2578e, 2026-12-05:
 | Prefill, 512 tokens | 1150 tok/s | **1807 tok/s** | **1.6×** |
 
 - llama.cpp runs with `-ngl 99 -fa 1 -ot per_layer_token_embd=CPU` (the per-layer embeddings on the host, as in Ruby).
-- MTP speed depends on how often the draft is accepted, so on the text.
+- MTP speed depends on how often the draft is accepted, so on the text. An edit repeats much of its input, so MTP drafts more of it.
+- llama.cpp wrote at about 67 tok/s in later runs on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text.
 
 Log: [bench-mi50.txt](bench-mi50.txt).
 
@@ -93,7 +97,7 @@ Past 2051 tokens Qwen4 attends to a selected set of past blocks (QSA, the model'
 selection as llama.cpp. The KV cache lives in one place, chosen when the model loads:
 
 - **In VRAM** (default): up to about 405K tokens on a 32 GB card (UD-Q4_K_XL, f16 KV).
-- **In system RAM** (`G9_KV_HOST=1`; `g9-gen` also takes `--kv-host`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
+- **In system RAM** (`G9_KV_HOST=1`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
   1,048,576 tokens. Past about 405K this is the only way. Output is identical either way.
 
 Ruby doesn't move part of the cache once VRAM fills up; set `G9_KV_HOST=1` for contexts bigger than VRAM holds.
@@ -117,7 +121,7 @@ itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plu
 - Leave room for the OS and anything else running: for 1M, a machine with 48 GB or more.
 - Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
 - Server (Docker): `--ulimit memlock=-1 -e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
-  the conversation (1 s to start at 482K tokens). `g9-gen`: `--ctx 1048576 --kv-host`. Details:
+  the conversation (1 s to start at 482K tokens). For native `g9-gen`, set `G9_KV_HOST=1` and pass `--ctx 1048576`. Details:
   [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md#use).
 
 ## Reproduce

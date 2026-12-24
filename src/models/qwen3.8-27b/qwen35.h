@@ -27,6 +27,8 @@ class DFlash2;
 struct DflState;
 
 struct QwenOptions {
+    int fit_draft_vocab = 0;  // zero includes adaptive vocabularies
+    int replicas = 1, fit_checkpoints = 0;  // server layout for automatic kernel admission
     int n_ctx = 4096;
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
@@ -118,9 +120,13 @@ public:
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
     // chat resume (g9-server): the current slot's per-row buffers for rows [0, n), each a prefix of its buffer: K and V of
     // every attention layer (the MTP head's too) and, qwen4, the indexer's raw keys and the pooled keys of complete
-    // blocks. Empty when they are not plain prefixes on one card: host KV, a layer or tensor split, or a slot that has
-    // read an image (its pool position table).
+    // blocks. Empty when they are not plain prefixes of device buffers: host KV or a tensor split (a layer split: each
+    // region names its card's stream).
     std::vector<StateRegion> seq_regions(int n);
+    // chat resume: rows [0, n) were just restored through seq_regions(n) and are text (RoPE position = row). A slot that
+    // has read an image takes the position of a pool's first row from its table: those of the pools that begin in the
+    // restored rows are the slot's previous conversation's until they are written again here.
+    void seq_restored(int n);
     void prepare_checkpoint();
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n);   // host KV: rows past n come from the ring again
@@ -333,6 +339,8 @@ private:
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
+    DevBuf r19_jmajor_;   // private Qwen4 draft prefix, allocated only on demand
+    const uint8_t * r19_source_ = nullptr;
     int mtp_nlog_ = 0;
     size_t gsv_per_ = 0, qkvs_per_ = 0;
     int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
@@ -467,6 +475,7 @@ private:
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns
+    void ple_advance(const int32_t * toks, int a);   // host half selector and token history after queuing the device copy
     void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);

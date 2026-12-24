@@ -100,6 +100,7 @@ struct GenReq {
     int think_max = 0;           // the client's own thinking budget (0: none)
     std::string think_msg;       // the sentence that closes the thinking (reasoning_budget_message, else G9_THINK_WRAP)
     int32_t think_start = -1, think_end = -1;
+    int tool_prefix = 0;         // before a generation suffix the next turn can omit
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
 };
@@ -370,7 +371,7 @@ class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
-    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, int kv_type, int n_slots, int bmax, int dev = 0)
+    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, int kv_type, int n_slots, int bmax, int dev = 0, int replicas = 1)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
@@ -379,6 +380,9 @@ public:
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
         QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.n_slots = n_slots; o.dflash_path = dflash_path;
+        o.fit_draft_vocab = draft_vocab;
+        o.replicas = replicas;
+        o.fit_checkpoints = std::max(1, 4 / n_slots);
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
@@ -804,7 +808,7 @@ private:
                 arch_->load(ref, rows, m.state_regions(), st);
                 m.set_n_past((int) ak);
                 m.restore_checkpoint_prefix(T.data(), (int) ak);
-                m.set_pos_off(0);
+                m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
                 S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
                 m.prepare_checkpoint();
                 S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
@@ -852,6 +856,9 @@ private:
                 return;
             }
             while (a < e) {
+                // Unlike GEMM prefill, this loop does not call the chunk-boundary yield hook.
+                // Both row-split ranks have finished the preceding forward, commit and MTP calls.
+                if (m.rsplit()) gone_edge(s, m);
                 const int n = std::min(NM, e - a);
                 m.forward_n(&T[a], n);
                 m.commit(n);
@@ -880,7 +887,7 @@ private:
             }
             if (a < e) feed_text(a, e);
         };
-        const int sys_cut = sys_checkpoint && j.r.imgs.empty() ? j.r.sys_end : 0;
+        const int sys_cut = j.r.imgs.empty() ? (j.r.sys_end ? j.r.sys_end : j.r.tool_prefix) : 0;
         if (edit_checkpoint || sys_cut > (int) L)
             S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); }, {}, sys_cut, edit_checkpoint);
         else if ((int) L < N - 1) {
@@ -2112,7 +2119,7 @@ public:
             fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", d, per);
             C_.emplace_back();
             C_.back().dev = d;
-            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_type, per, std::min(bmax, per), d);
+            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_type, per, std::min(bmax, per), d, n);
             C_.back().e->set_slot_base(per * ((int) C_.size() - 1));
         }
         per_ = per;
@@ -3030,6 +3037,8 @@ private:
     std::thread th_;
 };
 
+#include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts), GlimmerImages (--mmproj)
+
 // GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
 // work; ruby_* otherwise. Token and time counters grow when a request finishes.
 struct Metrics {
@@ -3163,6 +3172,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
                         "                 [--kv q8_0|tq4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
+                        "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
@@ -3174,7 +3184,7 @@ int main(int argc, char ** argv) {
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
     VideoOpts video_def;
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
-    int vocab_arg = -1;
+    int vocab_arg = -1, dfl_n_max = -1;
     float gap_arg = -1;
     int kv_type = 0;
     bool think_default = true, ctx_given = false, bmax_given = false;
@@ -3203,6 +3213,8 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
         else if (a == "--dflash") dflash_path = next();
+        else if (a == "--dflash-file") dflash_path = next();   // Muse Glimmer: the DFlash-2 drafter (Qwen4: as --dflash)
+        else if (a == "--dflash-n-max") dfl_n_max = std::stoi(next());   // Muse Glimmer: drafts a DFlash-2 cycle at most (1 .. 15)
         else if (a == "--draft-vocab") vocab_arg = std::max(0, std::stoi(next()));
         else if (a == "--edit-checkpoint") edit_checkpoint = true;
         else if (a == "--sys-checkpoint") sys_checkpoint = true;
@@ -3242,7 +3254,8 @@ int main(int argc, char ** argv) {
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
-    bool small_schema_room = false;
+    bool small_schema_room = false, tool_checkpoint = false;
+    bool vision_prefix = false;
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
     int ink_dev = 0;   // Inkling's card (ink_card)
@@ -3252,8 +3265,37 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
+                          getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT) throw std::runtime_error("unsupported architecture");
+        // A later image cannot retroactively checkpoint the first text turn. Require an explicit projector.
+        vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
+                        n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
+                        mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
+        if (arch == Arch::GLIMMER) {
+            if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
+            n_slots = 1;
+            if (!cards_arg.empty()) fprintf(stderr, "g9-server: Muse Glimmer: --cards is not used (G9_TSPLIT=a,b splits it over two cards)\n");
+            // the drafter: --dflash-file / --dflash / G9_DFLASH, else an --mtp-file whose general.architecture is dflash
+            if (dflash_path.empty() && !mtp_file.empty() && mtp_file != "none") {
+                GGUFFile df;
+                df.open(mtp_file);
+                if (df.arch() == "dflash") dflash_path = mtp_file;
+                else fprintf(stderr, "g9-server: Muse Glimmer has no MTP head: --mtp-file %s (architecture %s) is not used\n", mtp_file.c_str(), df.arch().c_str());
+            }
+            if (mtp_d == 0 && !dflash_path.empty()) { fprintf(stderr, "g9-server: --mtp 0: DFlash-2 off\n"); dflash_path.clear(); }
+            if (dfl_n_max < 0) dfl_n_max = mtp_d > 0 ? std::min(mtp_d, 15) : 15;   // --mtp N (or auto: 15)
+            dfl_n_max = std::max(1, std::min(15, dfl_n_max));
+            struct stat sd;
+            if (!dflash_path.empty()) {
+                if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash-2 drafter " + dflash_path);
+                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+            }
+            const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
+            n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1]);
+            mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
+        }
         if (arch == Arch::FLINT) {
             ink_dev = ink_card(cards_arg);
             if (ink_dev) G9_CK(hipSetDevice(ink_dev));
@@ -3326,7 +3368,8 @@ int main(int argc, char ** argv) {
     try {
         if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards);
         else
-        if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
+        if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
+        else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
@@ -3337,12 +3380,32 @@ int main(int argc, char ** argv) {
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
-    if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : "qwen35", kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    const bool glim = arch == Arch::GLIMMER;
+    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own CPU encoder (GlimmerVisionEncoder), not mtmd
+    if (!mmproj.empty() && glim) {
+        if (!GlimmerImages::is_glimmer(mmproj)) {
+            fprintf(stderr, "g9-server: --mmproj %s: projector type \"%s\", not muse-glimmer-1.5\n", mmproj.c_str(),
+                    g9::GlimmerVisionEncoder::probe_projector_type(mmproj).c_str());
+            return 1;
+        }
+        try { gvis = std::make_unique<GlimmerImages>(mmproj); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    } else if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
+    // Muse Glimmer's system prompt has "Current date: D.": fixed at start (G9_GL_DATE: another date, "" none), so a cached
+    // prompt is not lost at midnight
+    std::string glim_date;
+    {
+        const time_t now = time(nullptr);
+        struct tm lt{};
+        localtime_r(&now, &lt);
+        char b[32];
+        strftime(b, sizeof b, "%Y-%m-%d", &lt);
+        glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
+    }
+    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : "qwen35";
+    const std::string arch_name = arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
     const int64_t model_bytes = file_size(argv[1]);
     std::string digest;   // Ollama lists a sha256 digest: a stable stand-in from the path and size (no hashing of GBs)
     {
@@ -3464,6 +3527,7 @@ int main(int argc, char ** argv) {
                   {"type", "model"}, {"display_name", alias}, {"created_at", g9api::rfc3339_now()}, {"n_ctx", n_ctx}};
         json j = {{"object", "list"}, {"data", json::array({m})}, {"has_more", false}, {"first_id", alias}, {"last_id", alias}};
         if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
+        if (gvis) j["data"][0]["meta"] = json{{"vision", true}, {"video", false}};
         rag.model_entries(j["data"]);
         res.set_content(j.dump(), "application/json");
     });
@@ -3529,6 +3593,103 @@ int main(int argc, char ** argv) {
             body["tool_choice"] = "required";
         }
         const json schema = g9api::response_schema(body.contains("response_format") ? body["response_format"] : json());
+        if (glim) {   // Muse Glimmer: its own renderer and reply parser (src/text/glimmer_chat), no Jinja
+            namespace gl = g9::glimmer;
+            const json msgs = body.at("messages");
+            if (!msgs.is_array()) throw std::invalid_argument("messages must be a list");
+            json tools = body.contains("tools") && body["tools"].is_array() ? body["tools"] : json::array();
+            const std::string tchoice = body.contains("tool_choice") && body["tool_choice"].is_string() ? body["tool_choice"].get<std::string>() : "auto";
+            if (tchoice == "none") tools = json::array();
+            else if (tchoice == "required" && !tools.empty()) {
+                static std::once_flag once;
+                std::call_once(once, [] { fprintf(stderr, "g9-server: Muse Glimmer: tool_choice required is not enforced (no grammar): the model may answer in text\n"); });
+            }
+            gl::RenderOptions ro;
+            ro.current_date = glim_date;
+            ro.deferred = gl::DeferMode::Omit;   // defer_loading tools: not in the system prompt (cache stays)
+            if (!schema.is_null()) ro.response_format = json{{"type", "json_schema"}, {"json_schema", {{"schema", schema}}}};
+            bool think = think_default, think_set = false;
+            if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
+            if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
+            json re;
+            if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
+            if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
+            if (re.is_number()) {   // the Inkling 0 .. 0.99 scale: 0 off, above 0 medium
+                const double v = re.get<double>();
+                if (!(v >= 0 && v < 1)) throw std::invalid_argument("reasoning_effort as a number must be from 0 to 0.99");
+                re = v > 0 ? "medium" : "none";
+            }
+            if (!re.is_null()) {
+                if (!re.is_string()) throw std::invalid_argument("reasoning_effort must be a string or a number");
+                const gl::EffortChoice ec = gl::effort_from_client(re.get<std::string>());   // invalid_argument: a 400
+                if (think_set && think == ec.off)
+                    throw std::invalid_argument("enable_thinking " + std::string(think ? "true" : "false") + " conflicts with reasoning_effort " + re.get<std::string>());
+                ro.effort = ec.level;
+                ro.no_think = ec.off;
+            } else if (!think) { ro.effort = gl::Effort::Low; ro.no_think = true; }
+            const gl::Rendered rd = gl::render(msgs, tools, ro);
+            p.toks = tx.tokenize(rd.prompt, false, true);   // the prompt carries <|begin_of_text|> itself
+            size_t npatch = 0;
+            for (int32_t t : p.toks) npatch += t == gl::tok::kPatch;
+            for (int32_t t : p.toks) if (t == gl::tok::kVideo) throw std::invalid_argument("video input is not supported for Muse Glimmer yet (images only)");
+            if (npatch != rd.media.size()) throw std::runtime_error("internal: " + std::to_string(npatch) + " image placeholders for " + std::to_string(rd.media.size()) + " images");
+            if (npatch) {
+                if (!gvis) throw std::invalid_argument("image input needs the server started with --mmproj (the Muse Glimmer projector)");
+                std::vector<int32_t> out;
+                size_t mi = 0;
+                int hits = 0;
+                double enc_ms = 0;
+                const auto te = clk::now();
+                for (int32_t t : p.toks) {
+                    if (t != gl::tok::kPatch) { out.push_back(t); continue; }
+                    std::string id;
+                    bool hit = false;
+                    double ms = 0;
+                    const GlimmerImages::Ent e = gvis->rows(GlimmerImages::part_bytes(rd.media[mi++]), id, hit, ms);
+                    hits += hit; enc_ms += ms;
+                    uint64_t h = 1469598103934665603ull;   // FNV-1a of the image id and its row count, then one id a row
+                    for (unsigned char c : id) { h ^= c; h *= 1099511628211ull; }
+                    for (int k = 0; k < 4; ++k) { h ^= (unsigned char) (e.n >> (8 * k)); h *= 1099511628211ull; }
+                    const std::vector<int32_t> sp = gl::image_tokens(e.n, -1);
+                    ImgSpan im;
+                    im.seq = true; im.nx = e.n; im.ny = 1; im.id = id; im.embd = e.rows;
+                    for (size_t k = 0; k < sp.size(); ++k) {
+                        if (sp[k] >= 0) { out.push_back(sp[k]); continue; }
+                        if (im.at == 0) im.at = (int) out.size();
+                        const int r0 = (int) out.size() - im.at;
+                        out.push_back(-1 - (int32_t) (((h + (uint64_t) r0 * 0x9E3779B97F4A7C15ull) >> 33) & 0x3FFFFFFF));
+                    }
+                    g.imgs.push_back(im);
+                }
+                p.toks.swap(out);
+                g.enc_hits = hits;
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer CPU encoder, %.0f ms encoding), %zu prompt tokens\n",
+                        npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(), enc_ms, p.toks.size());
+            }
+            if (body.value("logprobs", false)) {
+                const int n = body.value("top_logprobs", 0);
+                if (n < 0 || n > 20) throw std::invalid_argument("top_logprobs must be 0 .. 20");
+                g.logprobs = n;
+            }
+            p.stream = body.value("stream", false);
+            sampler_from(body, g);
+            for (auto & s : gl::stop_strings()) g.stop.push_back(s);   // the model opening another role's message
+            gl::ParseOptions po;
+            po.tools = tools.empty() ? json() : tools;
+            po.parallel_tool_calls = body.value("parallel_tool_calls", true);
+            po.prefilled_recipient = rd.prefilled_recipient;
+            auto to_msg = [](const gl::Msg & m) {
+                common_chat_msg c;
+                c.role = "assistant";
+                c.content = m.content;
+                c.reasoning_content = m.reasoning;
+                for (auto & tc : m.tool_calls) { common_chat_tool_call x; x.name = tc.name; x.arguments = tc.arguments; c.tool_calls.push_back(x); }
+                return c;   // tool call ids: given by the API layer (oai_message, the stream's first delta, AnthBlocks)
+            };
+            p.parse = [po, to_msg](const std::string & text, bool partial) { return to_msg(gl::parse(text, po, partial)); };
+            p.consumed = [po](const std::string & text) { size_t e = std::string::npos; gl::parse(text, po, false, &e); return e; };
+            return p;
+        }
         common_chat_templates_inputs in;
         std::vector<VisionMedia> images;   // image / video file bytes, in prompt order
         json msgs = body.at("messages");
@@ -3679,6 +3840,22 @@ int main(int argc, char ** argv) {
         if (images.empty()) {
             p.toks = tx.prompt_tokens(cp);
             if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, p.toks);
+            // Only a long system prompt followed by a short first question. Reuse the existing snapshot
+            // pool and retain the normal end checkpoint. Never split the image prefill itself.
+            if (vision_prefix && cards.size() == 1 && think_set && !think && re.is_null() && schema.is_null() &&
+                in.tools.empty() && in.messages.size() == 2 && in.messages[0].role == "system" &&
+                in.messages[1].role == "user" && p.toks.size() >= 256) {
+                const int cut = sys_boundary(in, p.toks);
+                if (cut > 0 && p.toks.size() - (size_t) cut <= 32) g.sys_end = cut;
+            }
+            // Dense Qwen templates omit the empty thinking block from older tool turns.
+            // Keep the usual end checkpoint too. Only cut on an exact token suffix.
+            if (tool_checkpoint && !g.sys_end && !think && !in.tools.empty() && p.toks.size() >= 256) {
+                const auto suffix = tx.tokenize("<think>\n\n</think>\n\n", false, true);
+                if (suffix.size() > 1 && suffix.size() < p.toks.size() &&
+                    std::equal(suffix.rbegin(), suffix.rend(), p.toks.rbegin()))
+                    g.tool_prefix = (int) (p.toks.size() - suffix.size());
+            }
         }
         else {   // text tokens + image rows (encoded here, outside the engine thread)
             std::vector<VisionSeg> segs;
@@ -4044,7 +4221,7 @@ int main(int argc, char ** argv) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { ollama_err(res, 400, e); return; }
         json caps = json::array({"completion", "tools", "thinking"});
-        if (vis) caps.push_back("vision");
+        if (vis || gvis) caps.push_back("vision");
         json j = {{"modelfile", ""}, {"parameters", ""}, {"template", ""}, {"details", ollama_details()},
                   {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", n_ctx}}},
                   {"capabilities", caps}, {"modified_at", g9api::rfc3339_now()}};

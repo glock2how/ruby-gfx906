@@ -56,7 +56,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
             if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == (inject ? 5 : 4))
                 q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
-            else if (!rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
+            else if (!rs_ || !rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
                 k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                     R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
         } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
@@ -73,7 +73,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             if (nt <= fn && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
-                if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
+                if (!rs_ || !rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
                                    (block_q8_1 *) q8b_.p, xo, qo, st_))
                     switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
 #undef Q4_FN
@@ -155,7 +155,7 @@ float * Qwen35::q4_stage(int which, int n) {
 }
 
 void Qwen35::hc_post(int nt) {
-    k_hc_post<<<dim3((c_.n_embd + 255) / 256, nt), 256, 0, st_>>>(hres_.as<float>(), t_.as<float>(), q4_inj(), c_.n_embd, c_.hc);
+    k_hc_post<<<dim3((c_.n_embd + 255) / 256, nt), 256, r19_lds(c_.n_embd == 2048 && nt == 2 ? 12 : 0, 256, 0), st_>>>(hres_.as<float>(), t_.as<float>(), q4_inj(), c_.n_embd, c_.hc);
 }
 
 void Qwen35::q4_embed(const float * rows, int nt) {
@@ -438,10 +438,14 @@ void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
     go_far();
     k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>() + (size_t) col * HW, a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
     if (home) go_home();
+    ple_advance(toks, a);
+}
+
+void Qwen35::ple_advance(const int32_t * toks, int a) {
     pcp_ ^= 1;
     for (int i = 0; i < a; ++i) {
         ptok_.erase(ptok_.begin());
-        ptok_.push_back(toks && toks[i] >= 0 ? toks[i] : c.ple_img);
+        ptok_.push_back(toks && toks[i] >= 0 ? toks[i] : c_.ple_img);
     }
 }
 
@@ -837,7 +841,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     mtp_upload(embd, n);
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     h = rs_mtp_h(h, (size_t) n * HW);   // rs_mtp.inc: ts_h, or this rank's own copy
-    k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
+    k_mtp_cat<256><<<dim3(c.hc, n), 256, r19_lds(n == 1 && c.hc == 4 ? 12 : 0, 256, 16), st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
     // the output rows (t, s) are the residual's layout. A decode's pairs (n <= NMAX: up to 4 NMAX columns) go through matvecs
     // of mv_cols_ columns: past mv_cols_ a call, mv() takes the prefill's path (the whole matrix to fp16, then a rocBLAS GEMM),
     // about 0.75 ms more on gfx900 for each head call with 3 or more pairs (rocprof, MTP code: a draft step 1.18 -> 0.98 ms
@@ -878,7 +882,8 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
         DevMat Wr = Wo;
         if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
-        mvq(Wr, mtplog_.as<float>());   // q8_ holds xn_ row 0 (k_hc_mix)
+        if (split_ || comm_ || o_.share || !r19_draft(Wr, q8_.p, mtplog_.as<float>(), r19_jmajor_, r19_source_, st_))
+            mvq(Wr, mtplog_.as<float>());   // q8_ holds xn_ row 0 (k_hc_mix)
         mtp_nlog_ = (int) Wr.L.N;
     } else mv(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), 1);
     return mtplog_.as<float>();
@@ -954,7 +959,8 @@ bool Qwen35::q4_moe(int il, int nt) {
                                               il, nt, (int) check);
             (void) logged;
             const float * W = Vv(L(il, "ffn_gate_inp.weight"));
-            k_q4_router_r5<<<64 + nt, 256, 0, st_>>>(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
+            auto * router = r19_ic() ? k_q4_router_r5<true> : k_q4_router_r5<false>;
+            router<<<64 + nt, 256, 0, st_>>>(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
             if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
         }
         else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
@@ -990,11 +996,13 @@ bool Qwen35::q4_moe(int il, int nt) {
     if (Wg.L.r11 || Wu.L.r11 || Wd.L.r11) {
         if (!Wg.L.r11 || !Wu.L.r11 || !Wd.L.r11 || e8 || ts != GGML_TYPE_Q8_0)
             throw std::runtime_error("qwen4: incompatible R11 expert layouts");
-        auto * run = nt == 1 ? q4_r11_moe<false> : q4_r11_moe<true>;
+        // G9_R19_IC: only the one-column gate/up gains from rolled loops (the cached kernels lose 7-10 %)
+        auto * run = nt > 1 ? q4_r11_moe<true, false> : r19_ic() ? q4_r11_moe<false, true> : q4_r11_moe<false, false>;
         run(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
         return true;
     }
-#define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
+    const size_t gu_sm = r19_lds(e8 && nt == 1 ? 16 : 0, 512, 7168);
+#define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, gu_sm, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
 #define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out)
     const bool s8 = ts == GGML_TYPE_Q8_0;
     // q4-slotsmax: decode_batch B > 1 reads each expert's gate / up rows once for all its tokens (k_q4_gu_g, qwen4_slots.inc);

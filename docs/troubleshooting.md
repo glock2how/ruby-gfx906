@@ -14,6 +14,8 @@ with the full log and the output of `g9-info` on your model file.
 - [Model file not found: NAS, symlinks, spaces](#model-file-not-found-nas-symlinks-spaces)
 - [The server can't be reached](#the-server-cant-be-reached)
 - [It is slower than expected](#it-is-slower-than-expected)
+- [Qwen4 stops answering](#qwen4-stops-answering)
+- [Extra text in a JSON reply](#extra-text-in-a-json-reply)
 - [MTP head files](#mtp-head-files)
 - [Request errors](#request-errors)
 
@@ -119,7 +121,7 @@ cache with `G9_KV_HOST=1`.
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**
 
 - Cause: the file is not one of the architectures Ruby runs: Qwen3.8-27B and Qwen3.5 (`qwen35`), Qwen4-35B-A3B, Inkling 2
-  Mini (`inkling2`) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
+  Mini (`inkling2`), [Muse Glimmer](muse-glimmer.md) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
   `--embed` / `--rerank`.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
   You can ask for a model in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas).
@@ -131,7 +133,7 @@ cache with `G9_KV_HOST=1`.
   `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. The next line,
   `matrices without a decode or prefill kernel: N GB`, counts matrices that would load but have no kernel for prompts
   (a dense Q2_0 or MXFP4 matrix, say); Ruby stops the load on them with the tensor's name. Use another quant of the same
-  model. The files listed in [bench/README.md](../bench/README.md) are the tested ones.
+  model. The files listed in [models/README.md](../models/README.md) are the tested ones.
 
 **`config: ...`, `gguf: missing key ...`, `gguf: missing tensor ...` or `weights: missing matrix ...`**
 
@@ -216,7 +218,7 @@ cache with `G9_KV_HOST=1`.
 
 ## It is slower than expected
 
-Compare like with like: the published numbers in [bench/README.md](../bench/README.md) come from an idle, cool
+Compare like with like: the published numbers in the [README](../README.md#speed-on-the-mi50) come from an idle, cool
 MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of each run (`power_w`).
 
 **MTP is off**
@@ -259,15 +261,27 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
   `/sys/class/kfd/kfd/proc/PID/stats_*/` goes up at each pause if this is the cause
   ([#38](https://github.com/G0ldd1/ruby-gfx906/pull/38)).
 
-**Unexpected reasoning in a JSON reply**
-
-With Qwen4 35B and a `q8_0` KV cache, a plain request for JSON can include reasoning even with thinking
-disabled. This also occurs on 2.1.3. For the default cache precision, omit `--kv q8_0` and unset `G9_KV`.
-If the caller requires JSON, use [structured output](api.md#structured-output) instead of relying on the prompt alone.
-
 **Long context**
 
 - Decode gets slower as the conversation grows. For long chats, `--kv q8_0` is the faster cache.
+
+## Qwen4 stops answering
+
+2.2.2 turns on [faster kernels](env.md#faster-qwen4-kernels) for Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL. If the server stops in the
+middle of a reply or while it loads the model:
+
+- Save the end of the server log, then restart with `-e G9_FAST=0` (native: `G9_FAST=0` before `g9-server`).
+- Leave `G9_R5_ROUTER` and `G9_R6_HC` unset. A long rewrite stalled with both on, and I haven't found the cause.
+- Please [open an issue](https://github.com/G0ldd1/ruby-gfx906/issues) with your model file, your flags and the log, even if `G9_FAST=0`
+  fixes it.
+
+## Extra text in a JSON reply
+
+Qwen4-35B-A3B can write text before the JSON when a plain request asks for only JSON with thinking off. I've seen it with a `q8_0` KV
+cache, and on UD-Q5_K_XL with the default cache too. llama.cpp also writes text first with that Q5 file.
+
+- If you need only JSON, use [structured output](api.md#structured-output) instead of asking for it in the prompt.
+- On other files, use the default F16 cache: leave out `--kv q8_0` and unset `G9_KV`.
 
 ## MTP head files
 
@@ -280,7 +294,7 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
 - A file without the head runs with MTP off. If you have the head as a separate GGUF, load it with
   `--mtp-file F` (Docker: `ARGS="--mtp-file /models/F.gguf"`). It must hold the `blk.64.nextn` block, or Ruby stops
   with `qwen35: F has no blk.64.nextn block`.
-- Inkling 2 Mini and Flint have no MTP.
+- Inkling 2 Mini and Flint have no MTP. Muse Glimmer uses an optional DFlash-2 drafter instead of an MTP head.
 - If the MTP head makes the model just miss a 16 GB card, `--mtp 0` leaves it unloaded.
 
 ## Request errors

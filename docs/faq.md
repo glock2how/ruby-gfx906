@@ -70,10 +70,10 @@ parts of the API that aren't there.
 
 Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it keeps the architecture and uses
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
-[bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
+[fine-tunes](fine-tunes.md), for example Caveling 2 Mini.
 
 Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
-4B](../models/qwen3.5/README.md) work too. [Flint 40B](../models/flint/README.md) and
+4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [Flint 40B](../models/flint/README.md) and
 [Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
 ## Docker or native?
@@ -92,11 +92,11 @@ reply, starts where the shared part ends. A slot holds one conversation at a tim
 keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
 
 Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
-another conversation, the one it leaves is kept in up to MB of host RAM, and going back to it restores it instead of
+another conversation, the one it leaves is kept within the host RAM budget (in MiB), and going back to it restores it instead of
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
 server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
 full. `--sys-checkpoint` (`G9_SYS_CHECKPOINT=1`) helps new chats that share a long system prompt and tools.
-Chat resume is off with `G9_KV_HOST=1`, a two-card split and image prompts. On a layer split `G9_SPLIT_RESUME=1` turns it
+Before 2.2.2, a Qwen4 slot that had read an image stopped saving text chats until a restart. Chat resume is off with `G9_KV_HOST=1`, a two-card split and image prompts. On a layer split `G9_SPLIT_RESUME=1` turns it
 on ([env.md](env.md)).
 
 More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
@@ -108,7 +108,7 @@ one reply is being written; several at once use it or batched steps, whichever i
 
 The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
 the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
-[bench/README.md](../bench/README.md) has the tables and the method: an idle GPU, a cool-down, one warm-up run,
+[bench/README.md](../bench/README.md) lists the results and the method: an idle GPU, a cool-down, one warm-up run,
 then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
 
 The published speeds come from a cool card. A card that runs hot for a long time clocks down; see
@@ -119,10 +119,10 @@ The published speeds come from a cool card. A card that runs hot for a long time
 On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB) Ruby decodes at 161 tok/s with MTP, 2.7x
 llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
-[bench/README.md](../bench/README.md).
+the [README](../README.md#speed-on-the-mi50).
 
 Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
-Qwen3.5 9B and 4B or Inkling 2 Mini on gfx906 cards.
+Qwen3.5 9B and 4B, Muse Glimmer or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?
 
