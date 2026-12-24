@@ -1,9 +1,11 @@
 // g9-pen-test.hip: MI50 hardware bit-exactness test for k_pen_apply, k_pen_restore, k_row_sumexp_p1/p2
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -77,6 +79,199 @@ __global__ void __launch_bounds__(64) k_row_sumexp_p2(const double * __restrict_
 #pragma unroll
     for (int o = 32; o > 0; o >>= 1) s += shfl_xor_f64(s, o);
     if (t == 0) out[r] = (float) s;
+}
+
+static __device__ __forceinline__ uint32_t topk_f2ord(float x) {
+    if (!(x == x)) return 0u;
+    if (x == 0.0f) x = 0.0f;
+    const uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+static __device__ __forceinline__ int topk_scan256(int v, int * wsum, int * tot = nullptr) {
+    const int t = threadIdx.x, lane = t & 63, w = t >> 6;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (lane >= o) x += y; }
+    if (lane == 63) wsum[w] = x;
+    __syncthreads();
+    int off = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (i < w) off += wsum[i];
+    if (tot) *tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    __syncthreads();
+    return x + off;
+}
+
+__global__ void __launch_bounds__(256) k_topk_k64_p1(const float * __restrict__ x, int64_t xs, int n, int K,
+                                                     float * __restrict__ ov, int * __restrict__ oi, int os) {
+    x  += blockIdx.y * xs;
+    ov += (size_t) blockIdx.y * os + (size_t) blockIdx.x * K;
+    oi += (size_t) blockIdx.y * os + (size_t) blockIdx.x * K;
+    __shared__ int hist[2048], wsum[4], sh_d, sh_above;
+    const int t = threadIdx.x, base = blockIdx.x * 4096;
+    uint32_t keys[16];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i0 = base + p * 1024 + t * 4;
+        if (i0 + 3 < n) {
+            const float4 f = *(const float4 *) (x + i0);
+            keys[4 * p + 0] = topk_f2ord(f.x);
+            keys[4 * p + 1] = topk_f2ord(f.y);
+            keys[4 * p + 2] = topk_f2ord(f.z);
+            keys[4 * p + 3] = topk_f2ord(f.w);
+        } else {
+            for (int j = 0; j < 4; ++j) keys[4 * p + j] = (i0 + j < n) ? topk_f2ord(x[i0 + j]) : 0u;
+        }
+    }
+    uint32_t prefix = 0u, mask = 0u;
+    int need = K;
+    for (int ps = 0; ps < 3; ++ps) {
+        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0, nb = ps == 2 ? 1024 : 2048, per = nb / 256;
+        for (int i = t; i < nb; i += 256) hist[i] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            if ((keys[k] & mask) == prefix) atomicAdd(&hist[(keys[k] >> sh) & (nb - 1)], 1);
+        }
+        __syncthreads();
+        int L = 0;
+        for (int i = 0; i < per; ++i) L += hist[nb - per * (t + 1) + i];
+        const int pin = topk_scan256(L, wsum), pex = pin - L;
+        if (pex < need && need <= pin) {
+            int c = pex;
+            for (int b = nb - per * t - 1; b >= nb - per * (t + 1); --b) {
+                if (c + hist[b] >= need) { sh_d = b; sh_above = c; break; }
+                c += hist[b];
+            }
+        }
+        __syncthreads();
+        const int d = sh_d;
+        need -= sh_above;
+        prefix |= (uint32_t) d << sh;
+        mask |= (uint32_t) (nb - 1) << sh;
+        __syncthreads();
+    }
+    int obase = 0, ebase = 0;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i0 = base + p * 1024 + t * 4;
+        int ceq = 0, cgt = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t k = keys[4 * p + j];
+            if (k > prefix) ++cgt;
+            else if (k == prefix) ++ceq;
+        }
+        int eq_tot = 0, tk_tot = 0;
+        const int pin_eq = topk_scan256(ceq, wsum, &eq_tot);
+        int eq_off = ebase + pin_eq - ceq;
+        int ctake = cgt;
+        if (eq_off < need) ctake += min(ceq, need - eq_off);
+        const int pin_tk = topk_scan256(ctake, wsum, &tk_tot);
+        int wpos = obase + pin_tk - ctake;
+        if (ctake > 0) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t k = keys[4 * p + j];
+                bool take = (k > prefix);
+                if (!take && k == prefix) { take = (eq_off < need); ++eq_off; }
+                if (take) {
+                    const int id = i0 + j;
+                    ov[wpos] = id < n ? x[id] : -INFINITY;
+                    oi[wpos] = id < n ? id : 0x7fffffff;
+                    ++wpos;
+                }
+            }
+        }
+        obase += tk_tot;
+        ebase += eq_tot;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_topk_k64_p2(const float * __restrict__ x, const int * __restrict__ xi, int m, int K,
+                                                     float * __restrict__ ov, int * __restrict__ oi) {
+    x  += (size_t) blockIdx.y * m;
+    xi += (size_t) blockIdx.y * m;
+    ov += (size_t) blockIdx.y * K;
+    oi += (size_t) blockIdx.y * K;
+    __shared__ int hist[2048], wsum[4], sh_d, sh_above;
+    __shared__ float wv[64];
+    __shared__ int   wi[64];
+    const int t = threadIdx.x;
+    uint32_t keys[16];
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        const int i = p * 256 + t;
+        keys[p] = (i < m && xi[i] != 0x7fffffff) ? topk_f2ord(x[i]) : 0u;
+    }
+    uint32_t prefix = 0u, mask = 0u;
+    int need = K;
+    for (int ps = 0; ps < 3; ++ps) {
+        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0, nb = ps == 2 ? 1024 : 2048, per = nb / 256;
+        for (int i = t; i < nb; i += 256) hist[i] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            if (p * 256 + t < m && (keys[p] & mask) == prefix) atomicAdd(&hist[(keys[p] >> sh) & (nb - 1)], 1);
+        }
+        __syncthreads();
+        int L = 0;
+        for (int i = 0; i < per; ++i) L += hist[nb - per * (t + 1) + i];
+        const int pin = topk_scan256(L, wsum), pex = pin - L;
+        if (pex < need && need <= pin) {
+            int c = pex;
+            for (int b = nb - per * t - 1; b >= nb - per * (t + 1); --b) {
+                if (c + hist[b] >= need) { sh_d = b; sh_above = c; break; }
+                c += hist[b];
+            }
+        }
+        __syncthreads();
+        const int d = sh_d;
+        need -= sh_above;
+        prefix |= (uint32_t) d << sh;
+        mask |= (uint32_t) (nb - 1) << sh;
+        __syncthreads();
+    }
+    int obase = 0, ebase = 0;
+    for (int p = 0; p < 16 && p * 256 < m; ++p) {
+        const int i = p * 256 + t;
+        const bool in = i < m;
+        const uint32_t k = keys[p];
+        const bool gt = in && k > prefix;
+        const bool eq = in && k == prefix;
+        int eq_tot = 0, tk_tot = 0;
+        const int pin_eq = topk_scan256(eq ? 1 : 0, wsum, &eq_tot);
+        const bool take = gt || (eq && (ebase + pin_eq - 1) < need);
+        const int pin_tk = topk_scan256(take ? 1 : 0, wsum, &tk_tot);
+        if (take) {
+            const int wp = obase + pin_tk - 1;
+            wv[wp] = xi[i] != 0x7fffffff ? x[i] : -INFINITY;
+            wi[wp] = xi[i];
+        }
+        obase += tk_tot;
+        ebase += eq_tot;
+    }
+    __syncthreads();
+    if (t < 64) {
+        float bv = t < obase ? wv[t] : -INFINITY;
+        int   bi = t < obase ? wi[t] : 0x7fffffff;
+#pragma unroll
+        for (int k = 2; k <= 64; k <<= 1) {
+            const bool dir = (t & k) == 0;
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const float pv = __shfl_xor(bv, j, 64);
+                const int   pi = __shfl_xor(bi, j, 64);
+                const bool want_better = ((t & j) == 0) == dir;
+                const bool p_better = pv > bv || (pv == bv && pi < bi);
+                if (want_better ? p_better : (!p_better && (pv != bv || pi != bi))) {
+                    bv = pv; bi = pi;
+                }
+            }
+        }
+        if (t < K) { ov[t] = bv; oi[t] = bi; }
+    }
 }
 
 int main() {
@@ -161,6 +356,49 @@ int main() {
                tc.rep, tc.freq, tc.pres, bit_diff, rest_diff, max_rel_f64, max_rel_f32);
         if (bit_diff || rest_diff || max_rel_f64 > 1e-5 || max_rel_f32 > 5e-4) { printf("FAIL\n"); return 1; }
     }
-    printf("ALL GPU PENALTY & SUMEXP TESTS PASSED!\n");
+    // Stress-test k_topk_k64_p1 + k_topk_k64_p2 (race-free topk_scan256) with continuous & heavy-tie rows
+    float * d_cv = nullptr, * d_fv = nullptr;
+    int * d_ci = nullptr, * d_fi = nullptr;
+    CK(hipMalloc(&d_cv, (size_t) R * nb * 64 * 4));
+    CK(hipMalloc(&d_ci, (size_t) R * nb * 64 * 4));
+    CK(hipMalloc(&d_fv, (size_t) R * 64 * 4));
+    CK(hipMalloc(&d_fi, (size_t) R * 64 * 4));
+    for (int mode = 0; mode < 2; ++mode) {
+        std::vector<float> rows = h_orig;
+        if (mode == 1) {
+            // Heavy ties across blocks and within waves
+            for (int r = 0; r < R; ++r) {
+                for (int j = 0; j < 200; ++j) rows[(size_t) r * V + ((j * 1237 + r * 71) % V)] = 15.0f + (float) (j % 5);
+            }
+        }
+        CK(hipMemcpy(d_x, rows.data(), rows.size() * 4, hipMemcpyHostToDevice));
+        std::vector<int> idx(V);
+        for (int K : {3, 20, 21, 50, 64}) {
+            const int m = nb * K;
+            std::vector<int> ref_i((size_t) R * K);
+            std::vector<float> ref_v((size_t) R * K);
+            for (int r = 0; r < R; ++r) {
+                std::iota(idx.begin(), idx.end(), 0);
+                const float * rw = rows.data() + (size_t) r * V;
+                std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+                                  [&](int a, int b) { return rw[a] != rw[b] ? rw[a] > rw[b] : a < b; });
+                for (int k = 0; k < K; ++k) { ref_i[r * K + k] = idx[k]; ref_v[r * K + k] = rw[idx[k]]; }
+            }
+            std::vector<int> got_i((size_t) R * K);
+            std::vector<float> got_v((size_t) R * K);
+            int mismatch = 0;
+            for (int iter = 0; iter < 20; ++iter) {
+                k_topk_k64_p1<<<dim3(nb, R), 256>>>(d_x, V, V, K, d_cv, d_ci, m);
+                k_topk_k64_p2<<<dim3(1, R), 256>>>(d_cv, d_ci, m, K, d_fv, d_fi);
+                CK(hipMemcpy(got_v.data(), d_fv, (size_t) R * K * 4, hipMemcpyDeviceToHost));
+                CK(hipMemcpy(got_i.data(), d_fi, (size_t) R * K * 4, hipMemcpyDeviceToHost));
+                if (memcmp(got_i.data(), ref_i.data(), (size_t) R * K * 4) != 0 ||
+                    memcmp(got_v.data(), ref_v.data(), (size_t) R * K * 4) != 0) ++mismatch;
+            }
+            printf("topk_k64 mode=%d K=%2d (20x%d rows) | mismatch=%d\n", mode, K, R, mismatch);
+            if (mismatch) { printf("FAIL\n"); return 1; }
+        }
+    }
+    printf("ALL GPU PENALTY, SUMEXP & TOPK_K64 TESTS PASSED!\n");
     return 0;
 }

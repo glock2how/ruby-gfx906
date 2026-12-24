@@ -153,10 +153,11 @@ public:
     // the logits ids[0 .. n) of the same rows, [row][n], queued: read them after the next topk_rows, which synchronises, and
     // before the next gather_rows. null: not here (row split, more than GATHER ids)
     static constexpr int GATHER = 2048;
+    static constexpr int PEN_MAX = 8192;   // max unique penalized tokens on GPU path (557 KiB pinned host RAM, 0 VRAM)
     const float * gather_rows(const float * src, int64_t stride, int nrows, const int32_t * ids, int n);
     // GPU exact penalties + top-K (and optional full-row softmax Z for top_k == 0 / > 63): applies exact llama.cpp
     // penalties in-place on `src`, runs top-K (and optional sum_exp), restores `src` bit-for-bit before sync when
-    // `restore` is true. False if unsupported (row split, n_pen > GATHER, etc.).
+    // `restore` is true. False if unsupported (row split, n_pen > PEN_MAX, etc.).
     bool topk_rows_pen(const float * src, int64_t stride, int nrows, int K,
                        const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
                        float rep_pen, float freq_pen, float pres_pen,
@@ -343,7 +344,7 @@ private:
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
     float * tk_host_ = nullptr;            // pinned: K values then K ids
     float * ga_mapped_ = nullptr, * ga_host_ = nullptr;   // gather_rows: GATHER ids, then NMAX rows of values
-    float * pen_mapped_ = nullptr, * pen_host_ = nullptr; // topk_rows_pen / apply_pen_row_async staging (1 + 2*NMAX)*GATHER + NMAX floats
+    float * pen_mapped_ = nullptr, * pen_host_ = nullptr; // topk_rows_pen / apply_pen_row_async staging (1 + 2*NMAX)*PEN_MAX + NMAX floats
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
@@ -358,6 +359,7 @@ private:
     int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
     int n_recr_ = 0, last_n_ = 0;
     bool mtp_on_ = false;
+    bool in_aside_ = false;                // true inside pf_yield(true) Aside (t_/hres_/hinj_/pn_ swapped to yb_)
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
     int pm_ = 0;                           // prefill chunk (0: no GEMM prefill)

@@ -4147,10 +4147,10 @@ void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
     std::vector<int64_t> ple = ple_all_;
     struct Aside {
         Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
-        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_, pw = m.pla_need_;
+        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_, pw = m.pla_need_; const bool aside = m.in_aside_;
         void swap() { for (int i = 0; i < 5; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
-        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = m.pla_need_ = 0; m.q8_src_ = nullptr; }
-        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; }
+        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = m.pla_need_ = 0; m.q8_src_ = nullptr; m.in_aside_ = true; }
+        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; m.in_aside_ = aside; }
     } aside(*this, live, ple);
     yield_fn(true);
     if (split_ && far_) swap_side();   // the set-aside rows go back on the home card
@@ -4823,8 +4823,8 @@ static __device__ __forceinline__ uint32_t topk_f2ord(float x) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-// 4-wave (256-thread) inclusive scan of thread values (0..4096) in a block; writes wave totals into wsum[4].
-static __device__ __forceinline__ int topk_scan256(int v, int * wsum) {
+// 4-wave (256-thread) inclusive scan of thread values (0..4096) in a block; optionally returns block total (race-free before final barrier).
+static __device__ __forceinline__ int topk_scan256(int v, int * wsum, int * tot = nullptr) {
     const int t = threadIdx.x, lane = t & 63, w = t >> 6;
     int x = v;
 #pragma unroll
@@ -4834,6 +4834,7 @@ static __device__ __forceinline__ int topk_scan256(int v, int * wsum) {
     int off = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) if (i < w) off += wsum[i];
+    if (tot) *tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
     __syncthreads();
     return x + off;
 }
@@ -4901,13 +4902,12 @@ __global__ void __launch_bounds__(256) k_topk_k64_p1(const float * __restrict__ 
             if (k > prefix) ++cgt;
             else if (k == prefix) ++ceq;
         }
-        const int pin_eq = topk_scan256(ceq, wsum);
-        const int eq_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        int eq_tot = 0, tk_tot = 0;
+        const int pin_eq = topk_scan256(ceq, wsum, &eq_tot);
         int eq_off = ebase + pin_eq - ceq;
         int ctake = cgt;
         if (eq_off < need) ctake += min(ceq, need - eq_off);
-        const int pin_tk = topk_scan256(ctake, wsum);
-        const int tk_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const int pin_tk = topk_scan256(ctake, wsum, &tk_tot);
         int wpos = obase + pin_tk - ctake;
         if (ctake > 0) {
 #pragma unroll
@@ -4981,11 +4981,10 @@ __global__ void __launch_bounds__(256) k_topk_k64_p2(const float * __restrict__ 
         const uint32_t k = keys[p];
         const bool gt = in && k > prefix;
         const bool eq = in && k == prefix;
-        const int pin_eq = topk_scan256(eq ? 1 : 0, wsum);
-        const int eq_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        int eq_tot = 0, tk_tot = 0;
+        const int pin_eq = topk_scan256(eq ? 1 : 0, wsum, &eq_tot);
         const bool take = gt || (eq && (ebase + pin_eq - 1) < need);
-        const int pin_tk = topk_scan256(take ? 1 : 0, wsum);
-        const int tk_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const int pin_tk = topk_scan256(take ? 1 : 0, wsum, &tk_tot);
         if (take) {
             const int wp = obase + pin_tk - 1;
             wv[wp] = xi[i] != 0x7fffffff ? x[i] : -INFINITY;
@@ -5167,11 +5166,11 @@ __global__ void __launch_bounds__(64) k_row_sumexp_p2(const double * __restrict_
     if (t == 0) out[r] = (float) s;
 }
 
-static constexpr size_t PEN_HOST_FLOATS = (size_t) (1 + 2 * Qwen35::NMAX) * Qwen35::GATHER + Qwen35::NMAX;
+static constexpr size_t PEN_HOST_FLOATS = (size_t) (1 + 2 * Qwen35::NMAX) * Qwen35::PEN_MAX + Qwen35::NMAX;
 
 bool Qwen35::apply_pen_row_async(const float * row, int nv, const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
                                  float rep_pen, float freq_pen, float pres_pen, int slot_idx) {
-    if (rs_ || n_pen < 0 || n_pen > GATHER || slot_idx < 0 || slot_idx >= NMAX) return false;
+    if (rs_ || n_pen < 0 || n_pen > PEN_MAX || slot_idx < 0 || slot_idx >= NMAX) return false;
     if (n_pen == 0) return true;
     const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab;
     for (int i = 0; i < n_pen; ++i) if (pen_ids[i] < 0 || pen_ids[i] >= n) return false;
@@ -5181,11 +5180,11 @@ bool Qwen35::apply_pen_row_async(const float * row, int nv, const int32_t * pen_
         if (hipHostGetDevicePointer((void **) &pen_mapped_, host, 0) != hipSuccess) { (void) hipHostFree(host); return false; }
         pen_host_ = host;
     }
-    const size_t base = (size_t) slot_idx * 2 * GATHER;
+    const size_t base = (size_t) slot_idx * 2 * PEN_MAX;
     memcpy(pen_host_ + base, pen_ids, (size_t) n_pen * 4);
-    memcpy(pen_host_ + base + GATHER, pen_cnts, (size_t) n_pen * 4);
+    memcpy(pen_host_ + base + PEN_MAX, pen_cnts, (size_t) n_pen * 4);
     k_pen_apply<<<dim3((n_pen + 255) / 256, 1), 256, 0, st_>>>(const_cast<float *>(row), 0,
-        (const int *) (pen_mapped_ + base), (const int *) (pen_mapped_ + base + GATHER), nullptr, n_pen,
+        (const int *) (pen_mapped_ + base), (const int *) (pen_mapped_ + base + PEN_MAX), nullptr, n_pen,
         rep_pen, freq_pen, pres_pen);
     return true;
 }
@@ -5194,7 +5193,7 @@ bool Qwen35::topk_rows_pen(const float * src, int64_t stride, int nrows, int K,
                            const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
                            float rep_pen, float freq_pen, float pres_pen,
                            int32_t * ids, float * vals, int nv, bool restore, float * z_out) {
-    if (rs_ || nrows < 1 || nrows > NMAX || K < 1 || K > 64 || nrows * K > 512 || n_pen < 0 || n_pen > GATHER) return false;
+    if (rs_ || nrows < 1 || nrows > NMAX || K < 1 || K > 64 || nrows * K > 512 || n_pen < 0 || n_pen > PEN_MAX) return false;
     const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab;
     for (int i = 0; i < n_pen; ++i) if (pen_ids[i] < 0 || pen_ids[i] >= n) return false;
     if ((n_pen > 0 || z_out) && !pen_host_) {
@@ -5206,7 +5205,7 @@ bool Qwen35::topk_rows_pen(const float * src, int64_t stride, int nrows, int K,
     const int * d_ids = nullptr, * d_cnts = nullptr;
     float * d_saved = nullptr;
     if (n_pen > 0) {
-        const size_t cnt_off = GATHER, sav_off = (size_t) (1 + NMAX) * GATHER;
+        const size_t cnt_off = PEN_MAX, sav_off = (size_t) (1 + NMAX) * PEN_MAX;
         memcpy(pen_host_, pen_ids, (size_t) n_pen * 4);
         memcpy(pen_host_ + cnt_off, pen_cnts, (size_t) nrows * n_pen * 4);
         d_ids = (const int *) pen_mapped_;
@@ -5216,7 +5215,7 @@ bool Qwen35::topk_rows_pen(const float * src, int64_t stride, int nrows, int K,
             d_ids, d_cnts, d_saved, n_pen, rep_pen, freq_pen, pres_pen);
     }
     const float * fv = topk_enqueue(src, stride, nrows, K, tk_host_, nv);
-    const size_t z_off = (size_t) (1 + 2 * NMAX) * GATHER;
+    const size_t z_off = (size_t) (1 + 2 * NMAX) * PEN_MAX;
     if (z_out) {
         const int nb = (n + 4095) / 4096;
         // tkv_ is at least (nb+1)*512*4 bytes (~127 KiB); NMAX*nb*8 <= 4 KiB fits cleanly at offset 0.

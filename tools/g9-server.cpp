@@ -731,7 +731,7 @@ private:
             const int K = S.smp->topk_gpu_pen(rows, need_z);
             if (K > 0) {
                 std::vector<int32_t> pids, pcnts;
-                if (S.smp->pen_table(d, rows, Qwen35::GATHER, V, pids, pcnts)) {
+                if (S.smp->pen_table(d, rows, Qwen35::PEN_MAX, V, pids, pcnts)) {
                     t.ki.resize((size_t) rows * K);
                     t.kv.resize((size_t) rows * K);
                     if (need_z) t.z.resize((size_t) rows);
@@ -1065,7 +1065,7 @@ private:
         const int nv = m_->mtp_nlog();
         if (pen_gpu()) {
             std::vector<int32_t> pids, pcnts;
-            if (S.smp->pen_table(d.data(), k + 1, Qwen35::GATHER, nv, pids, pcnts)) {
+            if (S.smp->pen_table(d.data(), k + 1, Qwen35::PEN_MAX, nv, pids, pcnts)) {
                 const int n_pen = (int) pids.size();
                 int32_t t2[2]; float v2[2];
                 const int K = (nv == 1 || gap <= 0.f) ? 1 : 2;
@@ -1423,7 +1423,7 @@ private:
                         const int i = index[z];
                         const Slot & s = S_[active[i]];
                         if (!pen_drafts(s)) continue;
-                        if (s.smp->pen_table(result[i].drafts.data(), d + 1, Qwen35::GATHER, nv, pids, pcnts) && !pids.empty()) {
+                        if (s.smp->pen_table(result[i].drafts.data(), d + 1, Qwen35::PEN_MAX, nv, pids, pcnts) && !pids.empty()) {
                             const int np = (int) pids.size();
                             const auto & sp = s.job->r.sp;
                             m.apply_pen_row_async(lg + (size_t) (z - j) * nv, nv, pids.data(), &pcnts[(size_t) d * np], np,
