@@ -483,7 +483,7 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool run_lm
                              !getenv("G9_MOE_STAT") && !getenv("G9_R5_CHECK");
     const bool use_graph = g_on && DGraphs::enabled() && run_lm && mode <= 1 && kv_type_ == KV_TQ4 &&
                            !parts_ && !prof_lm && !split_ && !comm_ && !rs_ && !img_pos_ && !kvh_ && !clef_dst_ && !dfl_ && !o_.reader &&
-                           !attn_old_ && !g_q4_slots && nt >= 1 && nt <= 5 && q4_r8_on() && c.ple_layer == 1 &&
+                           !attn_old_ && !g_q4_slots && !in_aside_ && nt >= 1 && nt <= 5 && q4_r8_on() && c.ple_layer == 1 &&
                            c.n_head == 16 && c.n_head_kv == 2 && c.head_dim == 256 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
                            (is_qsa || (pbase + nt <= lim && pbase + nt <= attn_nch() * 32));
     if (use_graph) {
@@ -751,7 +751,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
                               !getenv("G9_MOE_STAT") && !getenv("G9_R5_CHECK");
     const bool use_mtp_graph = mg_on && DGraphs::enabled() && want_logits && kv_type_ == KV_TQ4 &&
                                !parts_ && !prof_lm && !split_ && !comm_ && !rs_ && !img_pos_ && !kvh_ && !o_.reader &&
-                               !attn_old_ && !g_q4_slots && n >= 1 && n <= 5 && q4_r8_on() &&
+                               !attn_old_ && !g_q4_slots && !in_aside_ && n >= 1 && n <= 5 && q4_r8_on() &&
                                c.n_head == 16 && c.n_head_kv == 2 && c.head_dim == 256 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
                                M(L(il, "attn_output.weight")).quant() &&
                                (is_qsa || (pos0 + n <= lim && pos0 + n <= attn_nch() * 32));

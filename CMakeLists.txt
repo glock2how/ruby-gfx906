@@ -190,6 +190,10 @@ add_executable(g9-sampler-test EXCLUDE_FROM_ALL tools/g9-sampler-test.cpp src/te
 target_link_libraries(g9-sampler-test PRIVATE llama-common)
 target_include_directories(g9-sampler-test PRIVATE src/text)
 set_target_properties(g9-sampler-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# GPU bit-exactness test for k_pen_apply, k_pen_restore, k_row_sumexp
+add_executable(g9-pen-test EXCLUDE_FROM_ALL tools/g9-pen-test.hip)
+target_link_libraries(g9-pen-test PRIVATE hip::host)
+set_target_properties(g9-pen-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON)
 option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)

@@ -3300,6 +3300,7 @@ Qwen35::~Qwen35() {
     }
     if (tk_host_) (void) hipHostFree(tk_host_);
     if (ga_host_) (void) hipHostFree(ga_host_);
+    if (pen_host_) (void) hipHostFree(pen_host_);
     for (int g = 0; g < 2; ++g) {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
@@ -4146,10 +4147,10 @@ void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
     std::vector<int64_t> ple = ple_all_;
     struct Aside {
         Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
-        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_, pw = m.pla_need_;
+        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_, pw = m.pla_need_; const bool aside = m.in_aside_;
         void swap() { for (int i = 0; i < 5; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
-        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = m.pla_need_ = 0; m.q8_src_ = nullptr; }
-        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; }
+        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = m.pla_need_ = 0; m.q8_src_ = nullptr; m.in_aside_ = true; }
+        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; m.in_aside_ = aside; }
     } aside(*this, live, ple);
     yield_fn(true);
     if (split_ && far_) swap_side();   // the set-aside rows go back on the home card
@@ -4822,8 +4823,8 @@ static __device__ __forceinline__ uint32_t topk_f2ord(float x) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-// 4-wave (256-thread) inclusive scan of thread values (0..4096) in a block; writes wave totals into wsum[4].
-static __device__ __forceinline__ int topk_scan256(int v, int * wsum) {
+// 4-wave (256-thread) inclusive scan of thread values (0..4096) in a block; optionally returns block total (race-free before final barrier).
+static __device__ __forceinline__ int topk_scan256(int v, int * wsum, int * tot = nullptr) {
     const int t = threadIdx.x, lane = t & 63, w = t >> 6;
     int x = v;
 #pragma unroll
@@ -4833,6 +4834,7 @@ static __device__ __forceinline__ int topk_scan256(int v, int * wsum) {
     int off = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) if (i < w) off += wsum[i];
+    if (tot) *tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
     __syncthreads();
     return x + off;
 }
@@ -4900,13 +4902,12 @@ __global__ void __launch_bounds__(256) k_topk_k64_p1(const float * __restrict__ 
             if (k > prefix) ++cgt;
             else if (k == prefix) ++ceq;
         }
-        const int pin_eq = topk_scan256(ceq, wsum);
-        const int eq_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        int eq_tot = 0, tk_tot = 0;
+        const int pin_eq = topk_scan256(ceq, wsum, &eq_tot);
         int eq_off = ebase + pin_eq - ceq;
         int ctake = cgt;
         if (eq_off < need) ctake += min(ceq, need - eq_off);
-        const int pin_tk = topk_scan256(ctake, wsum);
-        const int tk_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const int pin_tk = topk_scan256(ctake, wsum, &tk_tot);
         int wpos = obase + pin_tk - ctake;
         if (ctake > 0) {
 #pragma unroll
@@ -4980,11 +4981,10 @@ __global__ void __launch_bounds__(256) k_topk_k64_p2(const float * __restrict__ 
         const uint32_t k = keys[p];
         const bool gt = in && k > prefix;
         const bool eq = in && k == prefix;
-        const int pin_eq = topk_scan256(eq ? 1 : 0, wsum);
-        const int eq_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        int eq_tot = 0, tk_tot = 0;
+        const int pin_eq = topk_scan256(eq ? 1 : 0, wsum, &eq_tot);
         const bool take = gt || (eq && (ebase + pin_eq - 1) < need);
-        const int pin_tk = topk_scan256(take ? 1 : 0, wsum);
-        const int tk_tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const int pin_tk = topk_scan256(take ? 1 : 0, wsum, &tk_tot);
         if (take) {
             const int wp = obase + pin_tk - 1;
             wv[wp] = xi[i] != 0x7fffffff ? x[i] : -INFINITY;
@@ -5048,8 +5048,9 @@ void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int3
     memcpy(vals, tk_host_, (size_t) nrows * K * 4); memcpy(ids, tk_host_ + 512, (size_t) nrows * K * 4);
 }
 
-// the K largest of each row into host (pinned: values at 0, ids at 512, [row][K]), queued on the stream
-void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv) {
+// the K largest of each row into host (pinned: values at 0, ids at 512, [row][K]), queued on the stream.
+// Returns the device pointer holding the final [row][K] values (valid until the next topk_enqueue).
+const float * Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv) {
     if (K < 1 || K > 64 || nrows < 1 || nrows * K > 512) throw std::runtime_error("qwen35: top-k 1..64, rows x K <= 512");
     const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
@@ -5069,10 +5070,10 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
             k_topk_k64_p1<<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, K, cv, ci, m);
             k_topk_k64_p2<<<dim3(1, nrows), 256, 0, st_>>>(cv, ci, m, K, fv, fi);
         }
-        if (direct) return;
+        if (direct) return fv;
         G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
         G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
-        return;
+        return fv;
     }
     // all rows in one launch a pass; pass 2 writes after the rows' candidates (rows x K <= 512: the buffers hold 512 a block + 512)
     // Only the final 1-block pass benefits. rv[16], ri[16], win are fixed LDS.
@@ -5087,9 +5088,150 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     if (direct) { fv = tk_mapped_; fi = (int *) (tk_mapped_ + 512); }
     if (m <= 4096) k_topk<4><<<dim3(1, nrows), 1024, top_sm, st_>>>(cv, m, ci, m, K, fv, fi, K);
     else k_topk<16><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
-    if (direct) return;
+    if (direct) return fv;
     G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
+    return fv;
+}
+
+// Exact IEEE-754 llama.cpp penalties on device (matches llama_sampler_penalties_apply bit-for-bit).
+__global__ void __launch_bounds__(256) k_pen_apply(float * __restrict__ x, int64_t xs, const int * __restrict__ ids,
+        const int * __restrict__ cnts, float * __restrict__ saved, int n,
+        float rep_pen, float freq_pen, float pres_pen) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int r = blockIdx.y;
+    const size_t idx = (size_t) r * xs + ids[i];
+    const float orig = x[idx];
+    if (saved) saved[(size_t) r * n + i] = orig;
+    const int c = cnts[(size_t) r * n + i];
+    if (c > 0) {
+        const float v = orig <= 0.0f ? __fmul_rn(orig, rep_pen) : __fdiv_rn(orig, rep_pen);
+        const float pen = __fadd_rn(__fmul_rn((float) c, freq_pen), pres_pen);
+        x[idx] = __fsub_rn(v, pen);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_pen_restore(float * __restrict__ x, int64_t xs, const int * __restrict__ ids,
+        const float * __restrict__ saved, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int r = blockIdx.y;
+    x[(size_t) r * xs + ids[i]] = saved[(size_t) r * n + i];
+}
+
+static __device__ __forceinline__ double shfl_xor_f64(double v, int lane_mask) {
+    int lo = __double2loint(v), hi = __double2hiint(v);
+    lo = __shfl_xor(lo, lane_mask, 64);
+    hi = __shfl_xor(hi, lane_mask, 64);
+    return __hiloint2double(hi, lo);
+}
+
+// Full-row softmax partition function Z = sum_j expf(x[r][j] - M) in FP64 (using M = maxv[r * max_stride] from topk).
+__global__ void __launch_bounds__(256) k_row_sumexp_p1(const float * __restrict__ x, int64_t xs, int n,
+        const float * __restrict__ maxv, int max_stride, double * __restrict__ part, int nb) {
+    const int r = blockIdx.y, b = blockIdx.x, t = threadIdx.x;
+    const float M = maxv[(size_t) r * max_stride];
+    double s = 0.0;
+    const int base = b * 4096;
+    const float * row = x + (size_t) r * xs;
+    if (((uintptr_t) row & 15) == 0 && base + 4096 <= n) {
+        const float4 * v4 = (const float4 *) (row + base);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float4 q = v4[t + u * 256];
+            s += (double) expf(q.x - M);
+            s += (double) expf(q.y - M);
+            s += (double) expf(q.z - M);
+            s += (double) expf(q.w - M);
+        }
+    } else {
+        const int end = min(base + 4096, n);
+        for (int i = base + t; i < end; i += 256) s += (double) expf(row[i] - M);
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += shfl_xor_f64(s, o);
+    __shared__ double sh[4];
+    if ((t & 63) == 0) sh[t >> 6] = s;
+    __syncthreads();
+    if (t == 0) part[(size_t) r * nb + b] = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+}
+
+__global__ void __launch_bounds__(64) k_row_sumexp_p2(const double * __restrict__ part, int nb, float * __restrict__ out) {
+    const int r = blockIdx.y, t = threadIdx.x;
+    double s = 0.0;
+    for (int i = t; i < nb; i += 64) s += part[(size_t) r * nb + i];
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += shfl_xor_f64(s, o);
+    if (t == 0) out[r] = (float) s;
+}
+
+static constexpr size_t PEN_HOST_FLOATS = (size_t) (1 + 2 * Qwen35::NMAX) * Qwen35::PEN_MAX + Qwen35::NMAX;
+
+bool Qwen35::apply_pen_row_async(const float * row, int nv, const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
+                                 float rep_pen, float freq_pen, float pres_pen, int slot_idx) {
+    if (rs_ || n_pen < 0 || n_pen > PEN_MAX || slot_idx < 0 || slot_idx >= NMAX) return false;
+    if (n_pen == 0) return true;
+    const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab;
+    for (int i = 0; i < n_pen; ++i) if (pen_ids[i] < 0 || pen_ids[i] >= n) return false;
+    if (!pen_host_) {
+        float * host = nullptr;
+        if (hipHostMalloc((void **) &host, PEN_HOST_FLOATS * 4, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) return false;
+        if (hipHostGetDevicePointer((void **) &pen_mapped_, host, 0) != hipSuccess) { (void) hipHostFree(host); return false; }
+        pen_host_ = host;
+    }
+    const size_t base = (size_t) slot_idx * 2 * PEN_MAX;
+    memcpy(pen_host_ + base, pen_ids, (size_t) n_pen * 4);
+    memcpy(pen_host_ + base + PEN_MAX, pen_cnts, (size_t) n_pen * 4);
+    k_pen_apply<<<dim3((n_pen + 255) / 256, 1), 256, 0, st_>>>(const_cast<float *>(row), 0,
+        (const int *) (pen_mapped_ + base), (const int *) (pen_mapped_ + base + PEN_MAX), nullptr, n_pen,
+        rep_pen, freq_pen, pres_pen);
+    return true;
+}
+
+bool Qwen35::topk_rows_pen(const float * src, int64_t stride, int nrows, int K,
+                           const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
+                           float rep_pen, float freq_pen, float pres_pen,
+                           int32_t * ids, float * vals, int nv, bool restore, float * z_out) {
+    if (rs_ || nrows < 1 || nrows > NMAX || K < 1 || K > 64 || nrows * K > 512 || n_pen < 0 || n_pen > PEN_MAX) return false;
+    const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab;
+    for (int i = 0; i < n_pen; ++i) if (pen_ids[i] < 0 || pen_ids[i] >= n) return false;
+    if ((n_pen > 0 || z_out) && !pen_host_) {
+        float * host = nullptr;
+        if (hipHostMalloc((void **) &host, PEN_HOST_FLOATS * 4, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) return false;
+        if (hipHostGetDevicePointer((void **) &pen_mapped_, host, 0) != hipSuccess) { (void) hipHostFree(host); return false; }
+        pen_host_ = host;
+    }
+    const int * d_ids = nullptr, * d_cnts = nullptr;
+    float * d_saved = nullptr;
+    if (n_pen > 0) {
+        const size_t cnt_off = PEN_MAX, sav_off = (size_t) (1 + NMAX) * PEN_MAX;
+        memcpy(pen_host_, pen_ids, (size_t) n_pen * 4);
+        memcpy(pen_host_ + cnt_off, pen_cnts, (size_t) nrows * n_pen * 4);
+        d_ids = (const int *) pen_mapped_;
+        d_cnts = (const int *) (pen_mapped_ + cnt_off);
+        d_saved = restore ? (pen_mapped_ + sav_off) : nullptr;
+        k_pen_apply<<<dim3((n_pen + 255) / 256, nrows), 256, 0, st_>>>(const_cast<float *>(src), stride,
+            d_ids, d_cnts, d_saved, n_pen, rep_pen, freq_pen, pres_pen);
+    }
+    const float * fv = topk_enqueue(src, stride, nrows, K, tk_host_, nv);
+    const size_t z_off = (size_t) (1 + 2 * NMAX) * PEN_MAX;
+    if (z_out) {
+        const int nb = (n + 4095) / 4096;
+        // tkv_ is at least (nb+1)*512*4 bytes (~127 KiB); NMAX*nb*8 <= 4 KiB fits cleanly at offset 0.
+        double * part = (double *) tkv_.p;
+        k_row_sumexp_p1<<<dim3(nb, nrows), 256, 0, st_>>>(src, stride, n, fv, K, part, nb);
+        k_row_sumexp_p2<<<dim3(1, nrows), 64, 0, st_>>>(part, nb, pen_mapped_ + z_off);
+    }
+    if (n_pen > 0 && restore) {
+        k_pen_restore<<<dim3((n_pen + 255) / 256, nrows), 256, 0, st_>>>(const_cast<float *>(src), stride,
+            d_ids, d_saved, n_pen);
+    }
+    G9_CK(hipStreamSynchronize(st_));
+    memcpy(vals, tk_host_, (size_t) nrows * K * 4);
+    memcpy(ids, tk_host_ + 512, (size_t) nrows * K * 4);
+    if (z_out) memcpy(z_out, pen_host_ + z_off, (size_t) nrows * 4);
+    return true;
 }
 
 // a few logits of each row by id, straight to mapped host memory
