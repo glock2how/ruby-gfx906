@@ -95,12 +95,14 @@ template <> struct Mmq<GGML_TYPE_Q8_0> {
 template <ggml_type T, int NC>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_WPE))) k_mmq_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
-        int N, int nsb, size_t rg_bytes) {
+        int N, int nsb, size_t rg_bytes, const int * __restrict__ slot_table = nullptr) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1, SBQ = G * BPQ;
     static_assert(SBQ == 2 && W * 4 == G * BS, "MMQ: a superblock is 64 weights, whole words");
     const int2 it = items[blockIdx.y];
-    const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
+    const int e0 = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;   // a (0, 0) filler item: item lists built on the device, launched with an upper-bound count
+    const int e = slot_table ? slot_table[e0] : e0;
+    if (e < 0) return;     // cold expert on CPU (SpillMoe)
     const int lane = threadIdx.x;
     const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
@@ -376,71 +378,9 @@ template <> struct Mmqk<GGML_TYPE_Q2_K> {
     }
 };
 
-// codebook-grid types: the grid sits in LDS (k_mmqk_items loads it), decode takes it as lds
+// codebook-grid types (IQ3_XXS / IQ3_S / IQ2_*) live in standalone src/kernels/mmq_iq.hip for fast parallel compilation.
 template <ggml_type T> constexpr int mmqk_lds = 0;
-template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
-template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
-
-// IQ3_XXS (98 bytes): d (half) @0, qs[64] @2 (grid indices, 8 a sub-block), aux32[8] @66 (4 x 7 sign bits + 4-bit ls).
-// Sub-block j: 8 grid words (4 weights each), signs from aux_j; scale d (ls + 0.5) / 2 (ggml dequant). No mins.
-template <> struct Mmqk<GGML_TYPE_IQ3_XXS> {
-    static constexpr bool ok = true;
-    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
-        const float d = h2f_bits(rd16_(w, B0));
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int j = 2 * c + k;
-            const uint32_t aux = rd32_(w, B0 + 66 + 4 * j);
-            const uint32_t qa = rd32_(w, B0 + 2 + 8 * j), qb = rd32_(w, B0 + 6 + 8 * j);
-#pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t qq = l < 2 ? qa : qb;
-                const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * l, 7));
-                q[8 * k + 2 * l] = apply_sgn(lds[(qq >> (16 * (l & 1))) & 0xFF], s8 & 15);
-                q[8 * k + 2 * l + 1] = apply_sgn(lds[(qq >> (16 * (l & 1) + 8)) & 0xFF], s8 >> 4);
-            }
-            s[k] = d * (0.5f * (float) (aux >> 28) + 0.25f);
-        }
-        s[2] = s[3] = 0.0f;
-    }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
-        Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
-    }
-};
-
-// IQ3_S (110 bytes): d @0, qs[64] @2, qh[8] @66, signs[32] @74, scales[4] @106. Sub-block j: 9-bit indices (qs byte |
-// qh_j bit << 8), sign bytes signs[4j .. 4j + 3]; scale d (1 + 2 sc_j). No mins.
-template <> struct Mmqk<GGML_TYPE_IQ3_S> {
-    static constexpr bool ok = true;
-    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
-        const float d = h2f_bits(rd16_(w, B0));
-        const uint32_t sc = rd8_(w, B0 + 106 + c);
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int j = 2 * c + k;
-            const uint32_t qh = rd8_(w, B0 + 66 + j), sg = rd32_(w, B0 + 74 + 4 * j);
-            const uint32_t qa = rd32_(w, B0 + 2 + 8 * j), qb = rd32_(w, B0 + 6 + 8 * j);
-#pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t qq = l < 2 ? qa : qb;
-                const uint32_t i1 = ((qq >> (16 * (l & 1))) & 0xFF) | ((qh << (8 - 2 * l)) & 0x100);
-                const uint32_t i2 = ((qq >> (16 * (l & 1) + 8)) & 0xFF) | ((qh << (7 - 2 * l)) & 0x100);
-                const uint32_t sp = (sg >> (8 * l)) & 0xFF;
-                q[8 * k + 2 * l] = apply_sgn(lds[i1], sp & 15);
-                q[8 * k + 2 * l + 1] = apply_sgn(lds[i2], sp >> 4);
-            }
-            s[k] = d * (float) (1 + 2 * (int) ((sc >> (4 * k)) & 0x0F));
-        }
-        s[2] = s[3] = 0.0f;
-    }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
-        Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
-    }
-};
-template <ggml_type T> static __device__ __forceinline__ void mmqk_lds_init(uint32_t * lds) {
-    if constexpr (T == GGML_TYPE_IQ3_XXS) for (int i = threadIdx.x; i < 256; i += blockDim.x) lds[i] = iq3xxs_grid[i];
-    if constexpr (T == GGML_TYPE_IQ3_S) for (int i = threadIdx.x; i < 512; i += blockDim.x) lds[i] = iq3s_grid[i];
-}
+template <ggml_type T> static __device__ __forceinline__ void mmqk_lds_init(uint32_t *) {}
 
 #undef MQ
 #undef MD
@@ -516,10 +456,12 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
 template <int NC, int TB = 4, int WPE = (NC <= 16 ? 3 : 2)>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(WPE))) k_mmqk_iq4xs(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
-        int N, int nsb, size_t rg_bytes) {
+        int N, int nsb, size_t rg_bytes, const int * __restrict__ slot_table = nullptr) {
     const int2 it = items[blockIdx.y];
-    const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
+    const int e0 = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;
+    const int e = slot_table ? slot_table[e0] : e0;
+    if (e < 0) return;
     const int lane = threadIdx.x;
     const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
@@ -612,18 +554,20 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(WPE))) 
 template <ggml_type T, int NC, int TB = 1, bool R11 = false>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK_WPE))) k_mmqk_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
-        int N, int nsb, size_t rg_bytes) {
+        int N, int nsb, size_t rg_bytes, const int * __restrict__ slot_table = nullptr) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4;
     static_assert(QT<T>::qk == 256, "K-quant MMQ: 256-weight blocks");
     const int2 it = items[blockIdx.y];
-    const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
+    const int e0 = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;
+    const int e = slot_table ? slot_table[e0] : e0;
+    if (e < 0) return;     // cold expert on CPU (SpillMoe)
     const int lane = threadIdx.x;
     const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
     const int64_t yc = ys * 9;
     constexpr int LW = mmqk_lds<T>;
-    __shared__ uint32_t lgrid[LW > 0 ? LW : 1];
+    __shared__ alignas(8) uint32_t lgrid[LW > 0 ? LW : 1];
     if constexpr (LW > 0) { mmqk_lds_init<T>(lgrid); __syncthreads(); }
     float acc[NC];
 #pragma unroll

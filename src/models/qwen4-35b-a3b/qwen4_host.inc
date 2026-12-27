@@ -603,6 +603,7 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     dfl_feed(0, 1, n_past_);
     ++n_past_;
     kvh_flush();
+    if (spill_) spill_->step_done(st_);
     return logits_.as<float>();
 }
 
@@ -899,6 +900,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     static const bool on = !getenv("G9_MOE_FUSE") || atoi(getenv("G9_MOE_FUSE")) != 0;
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert;
+    if (spill_ && spill_->has_layer(il)) return false;
     if (!on || c.gate_up_merged || K != 8 || F != 512 || E != Q4_E || nt > mv_cols_ || lora_has_shexp(il)) return false;
     const DevMat & Wg = M(L(il, "ffn_gate_exps.weight")), & Wu = M(L(il, "ffn_up_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
     const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));

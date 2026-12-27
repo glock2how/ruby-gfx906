@@ -436,6 +436,75 @@ ModelConfig load_clef_config(const GGUFFile & f) {
     return m;
 }
 
+static NemoChonkConfig load_nemochonk(const GGUFFile & f) {
+    NemoChonkConfig c;
+    c.n_layer     = (int) f.get_int(".block_count");
+    c.n_embd      = (int) f.get_int(".embedding_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.hc_mult     = (int) f.get_int(".hyper_connection.count", 3);
+    c.rms_eps     = (float) f.get_f(".attention.layer_norm_rms_epsilon", 1e-5);
+    c.ln_eps      = (float) f.get_f(".attention.layer_norm_epsilon", 1e-6);
+    c.n_head      = (int) f.get_int(".attention.head_count");
+    c.head_dim    = (int) f.get_int(".attention.key_length");
+    c.attn_scale  = 1.0f / sqrtf((float) c.head_dim);
+    need(c.n_layer >= 1 && c.n_embd > 0 && (c.n_embd % 32) == 0 && c.hc_mult == 3, "nemochonk: basic dims / hc_mult");
+    need((int) f.get_int(".attention.value_length", c.head_dim) == c.head_dim, "nemochonk: key_length != value_length");
+
+    auto kv_arr = f.get_int_arr(".attention.head_count_kv", c.n_layer);
+    c.n_head_kv.resize(c.n_layer);
+    c.is_recr.resize(c.n_layer);
+    for (int i = 0; i < c.n_layer; ++i) {
+        c.n_head_kv[i] = (int) kv_arr[i];
+        c.is_recr[i] = (c.n_head_kv[i] == 0);
+        if (!c.is_recr[i]) need(c.n_head_kv[i] == 1, "nemochonk: expected MQA (head_count_kv=1)");
+    }
+
+    c.idx_heads = (int) f.get_int(".attention.indexer.head_count");
+    c.idx_dim   = (int) f.get_int(".attention.indexer.key_length");
+    c.idx_topk  = (int) f.get_int(".attention.indexer.top_k");
+
+    c.ssm_conv        = (int) f.get_int(".ssm.conv_kernel");
+    c.ssm_heads       = (int) f.get_int(".ssm.group_count");
+    c.ssm_d_k         = (int) f.get_int(".ssm.state_size");
+    c.ssm_inner       = (int) f.get_int(".ssm.inner_size");
+    c.ssm_d_v         = c.ssm_inner / std::max(1, c.ssm_heads);
+    c.ssm_householder = 3;
+    c.ssm_decay_min   = (float) f.get_f(".ssm.decay_min", 0.0);
+    need(c.ssm_conv == 4 && c.ssm_d_k == 128 && c.ssm_d_v == 64 && c.ssm_heads > 0 &&
+         (int) f.get_int(".ssm.time_step_rank") == c.ssm_heads, "nemochonk: GDP ssm dims");
+
+    auto ff_arr = f.get_int_arr(".feed_forward_length", c.n_layer);
+    auto fe_arr = f.get_int_arr(".expert_feed_forward_length", c.n_layer);
+    c.n_ff.resize(c.n_layer);
+    c.n_ff_exp.resize(c.n_layer);
+    for (int i = 0; i < c.n_layer; ++i) {
+        c.n_ff[i] = (int) ff_arr[i];
+        c.n_ff_exp[i] = (int) fe_arr[i];
+    }
+
+    c.n_expert             = (int) f.get_int(".expert_count");
+    c.n_expert_used        = (int) f.get_int(".expert_used_count");
+    c.n_expert_shared      = (int) f.get_int(".expert_shared_count", 1);
+    c.moe_latent           = (int) f.get_int(".moe_latent_size");
+    c.expert_weights_scale = (float) f.get_f(".expert_weights_scale", 1.0);
+    c.expert_weights_norm  = f.get_int(".expert_weights_norm", 1) != 0;
+    c.expert_gating_func   = (int) f.get_int(".expert_gating_func", 2);
+    c.relu_clamp           = 16.0f;
+    if (f.has(".router_bias_space")) {
+        const std::string bs = f.get_str(".router_bias_space");
+        need(bs == "score" || bs == "logit", "nemochonk: router_bias_space");
+        c.router_bias_on_logits = (bs == "logit");
+    }
+    need(c.n_expert >= 1 && c.n_expert <= 1024 && c.n_expert_used >= 1 && c.n_expert_used <= 16, "nemochonk: expert counts");
+    need(c.moe_latent > 0 && (c.moe_latent % 32) == 0, "nemochonk: moe_latent");
+
+    const TensorInfo & emb = f.at("token_embd.weight");
+    need(emb.ne[0] == c.n_embd, "nemochonk: token_embd width");
+    c.n_vocab = (int) emb.ne[1];
+    need(count_blocks(f) >= c.n_layer, "nemochonk: block count vs tensors");
+    return c;
+}
+
 ModelConfig load_config(const GGUFFile & f) {
     ModelConfig m;
     if (f.arch() == "qwen35" || f.arch() == "qwen35moe" || f.arch() == "qwen4exp") {   // qwen4exp: QwenConfig::qwen4
@@ -450,6 +519,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "muse-glimmer") {
         m.arch = Arch::GLIMMER;
         m.glim = load_glimmer(f);
+    } else if (f.arch() == "nemochonk") {
+        m.arch = Arch::NEMOCHONK;
+        m.nemo = load_nemochonk(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
@@ -493,6 +565,16 @@ std::string ModelConfig::summary() const {
           << c.attn_scale << "\n  logits: x " << c.logit_scale << ", softcap " << c.softcap << "; eps " << c.eps << ", post-norm eps " << c.post_eps
           << "; f16 KV " << (double) c.n_global() * 2 * c.n_head_kv * c.head_dim * 2 / 1024.0 << " KiB/token (global layers)\n  global layers:";
         for (int i = 0; i < c.n_layer; ++i) if (!c.is_swa[i]) o << " " << i;
+    } else if (arch == Arch::NEMOCHONK) {
+        const auto & c = nemo;
+        o << "nemochonk: " << c.n_layer << " layers (" << c.n_recr_layers() << " GDP + " << c.n_attn_layers()
+          << " MQA, " << c.n_moe_layers() << " MoE), embd " << c.n_embd << ", hc " << c.hc_mult << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
+          << "  gdp: " << c.ssm_heads << " heads (dk=" << c.ssm_d_k << ", dv=" << c.ssm_d_v << ", H=" << c.ssm_householder << "), conv " << c.ssm_conv << "x" << c.conv_dim()
+          << ", state " << c.gdp_state_bytes() / 1e6 << " MB\n"
+          << "  mqa: " << c.n_head << " q / 1 kv x " << c.head_dim << " (NoPE), indexer " << c.idx_heads << "x" << c.idx_dim << " top-" << c.idx_topk
+          << ", f16 KV " << (double) c.n_attn_layers() * 2 * c.head_dim * 2 / 1024.0 << " KiB/tok\n"
+          << "  moe: " << c.n_expert << " experts, top-" << c.n_expert_used << " (sigmoid, latent=" << c.moe_latent << ", scale=" << c.expert_weights_scale
+          << ", ReLU(clamp=" << c.relu_clamp << ")^2)";
     } else {
         const auto & c = ink;
         o << c.arch_key << ": " << c.n_block << " blocks, " << c.n_eval << " evaluations (blocks " << c.loop_start << "-" << c.loop_end - 1

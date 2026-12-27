@@ -53,6 +53,8 @@ public:
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
               int n_head, int n_head_kv, int hd, float scale, int kv_type = 0);
+    // Row-major C_f16[M][N] = A_f16[M][K] @ B_f16[N][K]^T (fp32 accumulate, fp16 output) via rocBLAS
+    void gemm_f16_tn(const void * A_f16, const void * B_f16, void * C_f16, int M, int N, int K);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {

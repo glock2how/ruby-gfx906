@@ -25,6 +25,7 @@ struct MtpHead {
 
 // throws std::runtime_error when an explicit --mtp-file does not match the model
 MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg);
+MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const NemoChonkConfig & c, const std::string & arg);
 
 // the effective draft settings: explicit flag > environment > head file > the model's default > off. Returns the log line.
 // spec: run the speculation controller where the model has one (Qwen4). Off when the depth is a head file's: its

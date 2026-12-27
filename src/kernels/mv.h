@@ -69,6 +69,8 @@ int mv_mmq_cols(const DevMat & W);
 // K-quant experts (Q4_K / Q5_K / Q6_K) on the MMQ items too (off by default; the Qwen MoE models turn it on). G9_MMQ_K=0: off.
 void mv_set_mmq_k(bool on);
 bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
+// Same as mv_mmq_items, with optional slot_table[e] indirection (slot < 0 skips cold CPU experts; nullptr = identity).
+bool mv_mmq_items_slots(const DevMat & W, const int * slot_table, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
 
 // The layout a matrix is uploaded in: ROW (the fork's kernel, mv_row.inc) or v4. G9_LAYOUT=v4|row overrides; the
 // default per type and shape comes from g9-mvtest side-by-side numbers (the faster one).

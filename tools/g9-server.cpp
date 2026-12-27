@@ -36,6 +36,7 @@
 #include "inkling.h"
 #include "flint.h"
 #include "flint_spec.h"
+#include "nemochonk.h"
 #include "text.h"
 #include "ckpt.h"
 #include "img_ident.h"
@@ -50,6 +51,7 @@
 #include "suffix_ctl.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
+#include "nemo_dflash2.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cctype>
@@ -2757,6 +2759,481 @@ private:
     std::mutex mu_;
 };
 
+// NemoChonk-Nano-95B-A7B (arch "nemochonk"): single-slot engine on SpillMoe (HBM2 hot + HostRAM cold experts)
+// with CheckpointStore (31 MB recurrent GDP state checkpoints in host RAM), GPU top-K sampling,
+// optional blk.40 MTP speculative decoding (greedy & sampled!) and O(1) SuffixIndex + LookupCtl.
+class NemoEngine : public GenEngine {
+public:
+    NemoEngine(const std::string & path, int n_ctx, int mtp_d = 0, const std::string & mtp_file = "",
+               float mtp_gap = 0.0f, int draft_vocab = 0, bool spec_on = true, int dev = 0,
+               const std::string & dflash_file = "", int dfl_n_max = -1)
+        : n_ctx_(n_ctx), mtp_d_(mtp_d), mtp_gap_(mtp_gap), draft_vocab_(draft_vocab), spec_on_(spec_on), dev_(dev) {
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(dev));
+        f_.open(path);
+        mc_ = load_config(f_);
+        NemoChonkOptions o;
+        o.n_ctx = n_ctx;
+        const int dfl_cap = getenv("G9_DFL_FULL_CAP") ? std::max(512, atoi(getenv("G9_DFL_FULL_CAP")))
+                                                      : std::min(std::max(n_ctx, 4096), 16384);
+        if (!dflash_file.empty()) {
+            struct stat sd{};
+            if (stat(dflash_file.c_str(), &sd) != 0) throw std::runtime_error("cannot read " + dflash_file);
+            const int pf_ch = o.prefill_chunk > 0 ? o.prefill_chunk : (n_ctx >= 65536 ? 2048 : n_ctx >= 8192 ? 1536 : 1024);
+            o.extra_vram_reserve = NemoDFlash2::estimate_vram_bytes((size_t) sd.st_size, mc_.nemo.n_vocab, dfl_cap)
+                                 + (size_t) pf_ch * nc_dfl2::TW * 4 + (64ULL << 20);
+            mtp_d_ = 0;
+        } else if (mtp_d_ > 0) {
+            o.load_mtp = true;
+            o.mtp_path = mtp_file;
+            o.mtp_vocab = draft_vocab_;
+        }
+        m_ = std::make_unique<NemoChonk>(f_, mc_.nemo, o);
+        if (!dflash_file.empty()) {
+            NemoDFlash2Target tg;
+            const TensorInfo * emb_t = &f_.at("token_embd.weight");
+            tg.embed = [this, emb_t](int32_t id, float * row) { embed_row(f_, *emb_t, id, row); };
+            tg.lm_head = [this](const float * h, const void * hq8, int rows, float * lg, int64_t ld, int nv, hipStream_t st) {
+                m_->lm_head_raw(h, hq8, rows, lg, ld, nv, st);
+            };
+            NemoDFlash2::Opts dop;
+            dop.n_max = std::max(1, std::min(NemoChonk::NMAX - 1, dfl_n_max > 0 ? dfl_n_max : (NemoChonk::NMAX - 1)));
+            dop.cap_full = dfl_cap;
+            dop.draft_vocab = draft_vocab_ > 0 ? draft_vocab_ : (getenv("G9_SPEC_VOCAB") ? atoi(getenv("G9_SPEC_VOCAB")) : 131072);
+            dfl_ = std::make_unique<NemoDFlash2>(dflash_file, m_->n_vocab(), tg, m_->stream(), dop);
+            m_->set_dflash_taps(dfl_->taps(), nc_dfl2::NTAP);
+            m_->on_tap = [this](const float * rows, int n, int pos0) {
+                if (!defer_tap_) dfl_->ingest(dctx_, rows, n, pos0);
+            };
+        } else if (mtp_d_ > 0 && !m_->has_mtp()) {
+            fprintf(stderr, "g9-server: NemoChonk has no MTP head loaded: --mtp off\n");
+            mtp_d_ = 0;
+        }
+        // Keep recurrent state checkpoints (+ 12 KB hpend_) in host RAM (0 VRAM so experts get maximum HBM2!)
+        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 0, ckpt_host_bytes());
+        warmup();
+    }
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        NemoChonk & m = *m_;
+        const int n = std::min(64, n_ctx_ - 16);
+        if (n < 4) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.reset();
+        m.prefill(w.data(), n, nullptr, m.has_mtp());
+        int32_t id = 0; float val = 0;
+        m.topk_to_host(1, &id, &val);
+        if (dfl_) {
+            int32_t d[8] = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]};
+            int32_t dd[8];
+            dfl_->draft_greedy(dctx_, w[0], n, std::min(dfl_->n_max(), 7), dd);
+            defer_tap_ = true;
+            m.forward_n(d, std::min(dfl_->n_max() + 1, 8));
+            m.commit(1);
+            defer_tap_ = false;
+            dctx_.reset();
+            dfl_cur_.clear();
+        } else if (mtp_d_ > 0 && m.has_mtp()) {
+            int32_t d[2] = {w[0], w[1]};
+            m.mtp(m.hpend(), &w[0], 1, n, true);
+            m.topk_rows(m.mtp(m.mtp_h(), &w[1], 1, n + 1, true), 0, 1, 1, &id, &val, m.mtp_nlog());
+            m.forward_n(d, 2);
+            m.commit(1);
+        } else {
+            m.decode(w[0]);
+            m.topk_to_host(1, &id, &val);
+        }
+        G9_CK(hipStreamSynchronize(m.stream()));
+        m.reset();
+        fprintf(stderr, "g9-server: NemoChonk warm-up %.2f s (--no-warmup skips)\n",
+                std::chrono::duration<double>(clk::now() - t0).count());
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return mc_.nemo.n_embd; }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (!r.imgs.empty()) throw std::runtime_error("NemoChonk takes text only");
+        std::lock_guard<std::mutex> lk(mu_);
+        if (dev_) G9_CK(hipSetDevice(dev_));
+        NemoChonk & m = *m_;
+        GenOut out;
+        const int N = (int) T.size();
+        const int V = m.n_vocab();
+        out.n_prompt = N;
+        auto t0 = clk::now();
+        size_t L = 0;
+        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        L = std::min<size_t>(L, N - 1);
+        if (L < cur_.size() || m.n_past() != (int) cur_.size()) {
+            const std::vector<int32_t> pre(T.begin(), T.begin() + L);
+            size_t rr = ck_->restore_longest(pre, m.stream(), [](const std::vector<int32_t> &, const std::string &) { return true; });
+            if (rr == 0) m.reset();
+            else m.set_n_past((int) rr);
+            cur_.assign(T.begin(), T.begin() + rr);
+            L = rr;
+        }
+        if (dfl_) {
+            size_t ld = 0;
+            while (ld < dfl_cur_.size() && ld < cur_.size() && dfl_cur_[ld] == cur_[ld]) ++ld;
+            if (ld == cur_.size() && dctx_.hi >= (int) ld) {
+                NemoDFlash2::trim(dctx_, (int) ld);
+                dfl_cur_.resize(ld);
+            } else {
+                dctx_.reset();
+                dfl_cur_.clear();
+            }
+        }
+        out.n_reused = (int) L;
+        try {
+            const bool keep_mtp = m.has_mtp();
+            const int dfl_keep = dfl_ ? std::max(nc_dfl2::CAP_SWA, dfl_->cap_full()) : 0;
+            auto feed = [&](int a, int e) {
+                if (a < e) {
+                    if (dfl_ && (e - a) > dfl_keep) {
+                        const int ch = m.pchunk();
+                        for (int p = a; p < e; p += ch) {
+                            const int cnt = std::min(ch, e - p);
+                            m.set_tap_enabled(p + cnt > N - dfl_keep);
+                            m.prefill(&T[p], cnt, nullptr, keep_mtp);
+                        }
+                        m.set_tap_enabled(true);
+                    } else {
+                        m.prefill(&T[a], e - a, nullptr, keep_mtp);
+                    }
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + e);
+                    if (dfl_ && dctx_.hi == (int) cur_.size()) dfl_cur_ = cur_;
+                }
+            };
+            if ((int) L < N - 1) {
+                feed((int) L, N - 1);
+                ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream(), "");
+            }
+            feed(std::max((int) L, N - 1), N);
+
+            Sampler smp(r.sp, V);
+            if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
+            for (int32_t t : T) smp.accept(t);
+            smp.begin_reply();
+
+            const int tkK = (r.logprobs < 0 && !r.grammar) ? smp.topk_needed() : 0;
+            std::vector<float> lg(tkK > 0 ? 0 : V);
+            int32_t ki[64]; float kv[64];
+            auto pick_row = [&](const float * row_dev) -> int32_t {
+                if (tkK > 0) {
+                    m.topk_rows(row_dev, V, 1, tkK, ki, kv, V);
+                    return smp.sample_topk(ki, kv, tkK);
+                }
+                m.row_to_host(row_dev, lg.data());
+                int32_t y = smp.sample(lg.data());
+                if (!smp.allowed(y)) {
+                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
+                    if (n) y = smp.sample_topk(ki, kv, n);
+                }
+                return y;
+            };
+            int32_t y = pick_row(m.logits_n(0));
+            auto t1 = clk::now();
+            out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
+            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            size_t maxstop = 0;
+            for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
+            out.finish = "length";
+
+            auto emit_tok = [&](int32_t tok, bool check_lg) -> bool {
+                if (tx->is_eog(tok)) { out.finish = "stop"; return false; }
+                if (check_lg && r.logprobs >= 0 && !lg.empty()) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), tok, r.logprobs));
+                out.text += tx->piece(tok, std::binary_search(r.keep.begin(), r.keep.end(), tok));
+                ++out.n_gen;
+                for (auto & s : r.stop) {
+                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
+                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; return false; }
+                }
+                if (out.n_gen >= max_new) return false;
+                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                return true;
+            };
+
+            const bool use_dfl = dfl_ != nullptr && !r.grammar && r.logprobs < 0 &&
+                                 !r.sp.penalties() && dctx_.hi == m.n_past();
+            const bool use_mtp = !use_dfl && mtp_d_ > 0 && m.has_mtp() && !r.grammar && r.logprobs < 0 &&
+                                 !r.sp.penalties() && (r.sp.temp <= 0.0f || !getenv("G9_NO_SMTP"));
+            if (use_dfl) {
+                constexpr int NM = NemoChonk::NMAX;
+                const bool greedy = r.sp.temp <= 0.0f;
+                smp.accept(y);
+                bool alive = emit_tok(y, false);
+                const bool sfx_on = !getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0;
+                const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+                std::vector<int32_t> d(NM), in(NM), ys(NM), nd_buf(NM);
+                std::vector<float> vs(NM);
+                std::vector<int32_t> cids((size_t) NM * nc_dfl2::TOP);
+                std::vector<float> cprobs((size_t) NM * nc_dfl2::TOP);
+                uint64_t rng = r.sp.seed ? (uint64_t) r.sp.seed : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+                auto u01 = [&]() -> float {
+                    rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                    return (float) ((rng * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
+                };
+                if (!greedy && lg.empty()) lg.resize((size_t) V);
+
+                while (alive && m.n_past() + 2 <= n_ctx_) {
+                    const int room = std::min({dfl_->n_max(), max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
+                    if (room <= 0) break;
+                    int dd = 0;
+                    if (greedy && sfx_on && cur_.size() >= 3) {
+                        sfx_.sync(cur_.data(), cur_.size());
+                        const int nh = (int) cur_.size() + 1;
+                        auto hfn = [&](int i) { return i < (int) cur_.size() ? cur_[i] : y; };
+                        SuffixIndex::Match sm = sfx_.find(cur_.data(), cur_.size(), hfn, nh, nd_buf.data(), room, sfx_min, lookup_img_stop(), true);
+                        if (sm.len >= sfx_min && sm.c > 0) {
+                            dd = std::min(room, sm.c);
+                            std::copy(nd_buf.begin(), nd_buf.begin() + dd, d.begin());
+                        }
+                    }
+                    if (dd == 0) {
+                        dfl_->draft_queue(dctx_, y, m.n_past(), room);
+                        if (greedy) {
+                            dd = dfl_->draft_finish_greedy(d.data());
+                        } else {
+                            dd = dfl_->draft_finish_sampled(d.data(), cids.data(), cprobs.data(),
+                                                            r.sp.temp, r.sp.top_p, r.sp.min_p, r.sp.top_k, rng);
+                        }
+                    }
+                    in[0] = y;
+                    for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+                    defer_tap_ = true;
+                    m.forward_n(in.data(), dd + 1);
+                    int a = 0;
+                    int32_t nxt = -1;
+                    if (greedy) {
+                        m.topk_rows(m.logits_n(0), V, dd + 1, 1, ys.data(), vs.data());
+                        while (a < dd && d[a] == ys[a]) { smp.accept(d[a]); ++a; }
+                        nxt = ys[a];
+                        smp.accept(nxt);
+                        const int acc = a;
+                        for (int k = 0; k < acc; ++k) {
+                            if (!emit_tok(d[k], false)) { a = k; nxt = d[k]; alive = false; break; }
+                        }
+                        if (alive) alive = emit_tok(nxt, false);
+                    } else {
+                        const float inv_t = 1.0f / std::max(r.sp.temp, 1e-6f);
+                        bool rejected = false;
+                        for (int row_i = 0; row_i < dd; ++row_i) {
+                            m.row_to_host(m.logits_n(row_i), lg.data());
+                            float mx = -INFINITY;
+                            for (int v = 0; v < V; ++v) if (lg[v] > mx) mx = lg[v];
+                            std::vector<std::pair<float, int32_t>> cand;
+                            cand.reserve(256);
+                            const float cut_minp = r.sp.min_p > 0.0f ? (mx + logf(r.sp.min_p) / inv_t) : (mx - 18.0f / inv_t);
+                            for (int v = 0; v < V; ++v) if (lg[v] >= cut_minp) cand.push_back({expf((lg[v] - mx) * inv_t), v});
+                            if (cand.empty()) cand.push_back({1.0f, 0});
+                            std::sort(cand.begin(), cand.end(), [](const auto & x, const auto & y2) { return x.first > y2.first; });
+                            if (r.sp.top_k > 0 && (int) cand.size() > r.sp.top_k) cand.resize((size_t) r.sp.top_k);
+                            float sum_p = 0.0f; for (auto & c : cand) sum_p += c.first;
+                            const float inv_p = 1.0f / std::max(sum_p, 1e-30f);
+                            for (auto & c : cand) c.first *= inv_p;
+                            if (r.sp.top_p > 0.0f && r.sp.top_p < 1.0f) {
+                                float cum = 0.0f; size_t keep = 0;
+                                while (keep < cand.size()) { cum += cand[keep++].first; if (cum >= r.sp.top_p) break; }
+                                cand.resize(std::max<size_t>(1, keep));
+                                float rs = 0.0f; for (auto & c : cand) rs += c.first;
+                                for (auto & c : cand) c.first /= std::max(rs, 1e-30f);
+                            }
+                            float p_d = 0.0f; for (auto & c : cand) if (c.second == d[row_i]) { p_d = c.first; break; }
+                            float q_d = 0.0f;
+                            for (int j = 0; j < nc_dfl2::TOP; ++j) if (cids[row_i * nc_dfl2::TOP + j] == d[row_i]) { q_d = cprobs[row_i * nc_dfl2::TOP + j]; break; }
+                            if (q_d > 0.0f && (p_d >= q_d || u01() * q_d < p_d)) {
+                                smp.accept(d[row_i]);
+                                if (!emit_tok(d[row_i], false)) { alive = false; nxt = d[row_i]; rejected = true; break; }
+                                ++a;
+                            } else {
+                                float res_sum = 0.0f;
+                                for (auto & c : cand) {
+                                    float qv = 0.0f;
+                                    for (int j = 0; j < nc_dfl2::TOP; ++j) if (cids[row_i * nc_dfl2::TOP + j] == c.second) { qv = cprobs[row_i * nc_dfl2::TOP + j]; break; }
+                                    c.first = std::max(0.0f, c.first - qv);
+                                    res_sum += c.first;
+                                }
+                                float target_u = u01() * res_sum, acc_u = 0.0f;
+                                nxt = cand[0].second;
+                                for (auto & c : cand) { acc_u += c.first; if (target_u <= acc_u) { nxt = c.second; break; } }
+                                smp.accept(nxt);
+                                if (!emit_tok(nxt, false)) alive = false;
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if (!rejected) {
+                            nxt = pick_row(m.logits_n(dd));
+                            smp.accept(nxt);
+                            if (!emit_tok(nxt, false)) alive = false;
+                        }
+                    }
+                    m.commit(a + 1);
+                    defer_tap_ = false;
+                    dfl_->ingest(dctx_, m.tap_buf(), a + 1, m.tap_pos0());
+                    cur_.push_back(y);
+                    for (int k = 0; k < a; ++k) cur_.push_back(d[k]);
+                    dfl_cur_ = cur_;
+                    ++out.cycles; out.accepted += a;
+                    y = nxt;
+                }
+            } else if (use_mtp) {
+                constexpr int NM = NemoChonk::NMAX;
+                const bool greedy = r.sp.temp <= 0.0f;
+                smp.accept(y);
+                bool alive = emit_tok(y, false);
+                const float * ph = m.hpend();
+                std::vector<int32_t> pt{y};
+                SpecCtl ctl;
+                ctl.init(mtp_d_, mtp_d_ == 2 && spec_on_, draft_vocab_);
+                ctl.ngk = 0; // O(1) SuffixIndex instead of O(N) scan
+                if (ctl.vfix == 0 && ctl.vcut == 0) ctl.vcut = std::max(0, SpecCtl::envi("G9_SPEC_VOCAB", 131072));
+                ctl.toks(cur_.begin(), cur_.end());
+                ctl.tok(y);
+                const bool sfx_on = !getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0;
+                const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+                std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
+                std::vector<float> vs(NM);
+                int32_t tk2[2]; float tv2[2];
+                auto draft_tok = [&](const float * lgd, int k) {
+                    if (mtp_gap_ <= 0.0f) { m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
+                    m.topk_rows(lgd, 0, 1, 2, tk2, tv2, m.mtp_nlog());
+                    d[k] = tk2[0];
+                    return tv2[0] - tv2[1] >= mtp_gap_;
+                };
+
+                while (alive && m.n_past() + mtp_d_ + 1 <= n_ctx_) {
+                    const int np = (int) pt.size();
+                    int sfx_lb = -1, sfx_c = 0;
+                    const auto st0 = clk::now();
+                    if (sfx_on && cur_.size() >= 3) {
+                        sfx_.sync(cur_.data(), cur_.size());
+                        const int nh = (int) cur_.size() + 1;
+                        auto hfn = [&](int i) { return i < (int) cur_.size() ? cur_[i] : y; };
+                        SuffixIndex::Match sm = sfx_.find(cur_.data(), cur_.size(), hfn, nh, nd.data(), NM - 1, sfx_min, lookup_img_stop(), true);
+                        if (sm.len > 0 && sm.len < LookupCtl::MIN) {
+                            if (sm.hits < 2 || sm.top_votes * 4 < sm.hits * 3) sm = {};
+                            else sm.c = std::min(sm.c, sm.len);
+                        }
+                        if (sm.len > 0 && sm.c > 0 && m.n_past() + sm.c + 1 <= n_ctx_) {
+                            sfx_lb = LookupCtl::bucket(sm.len);
+                            sfx_c = sm.c;
+                        }
+                    }
+                    m.mtp_vocab = ctl.draft_vocab();
+                    const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
+                    bool more = draft_tok(lgd, 0);
+                    const int32_t md0 = d[0];
+                    int ng = 0;
+                    bool took_sfx = false;
+                    if (sfx_lb >= 0 && nd[0] == md0 && lkc_.pick(sfx_lb)) { ng = sfx_c; took_sfx = true; }
+                    else if (sfx_lb >= 0 && nd[0] != md0) sfx_lb = -1;
+                    if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+                    int dd = ng > 0 ? ng : 1;
+                    for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more; ++k) {
+                        lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
+                        more = draft_tok(lgd, k); ++dd;
+                    }
+                    in[0] = y;
+                    for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+                    m.forward_n(in.data(), dd + 1);
+
+                    int a = 0;
+                    int32_t nxt = -1;
+                    if (greedy) {
+                        m.topk_rows(m.logits_n(0), V, dd + 1, 1, ys.data(), vs.data());
+                        while (a < dd && d[a] == ys[a]) { smp.accept(d[a]); ++a; }
+                        nxt = ys[a];
+                        smp.accept(nxt);
+                        const int acc = a;
+                        for (int k = 0; k < acc; ++k) {
+                            if (!emit_tok(d[k], false)) { a = k; nxt = d[k]; alive = false; break; }
+                        }
+                        if (alive) alive = emit_tok(nxt, false);
+                    } else {
+                        for (; a <= dd; ++a) {
+                            nxt = pick_row(m.logits_n(a));
+                            smp.accept(nxt);
+                            if (!emit_tok(nxt, false)) { alive = false; break; }
+                            if (a == dd || nxt != d[a]) break;
+                        }
+                    }
+                    m.commit(a + 1);
+                    ctl.seen(md0, (a > 0 ? d[0] : nxt) == md0, 0, a);
+                    if (sfx_lb >= 0) lkc_.seen(sfx_lb, took_sfx, a + 1, std::chrono::duration<double, std::milli>(clk::now() - st0).count());
+                    cur_.push_back(y);
+                    for (int k = 0; k < a; ++k) cur_.push_back(d[k]);
+                    for (int k = 0; k < a; ++k) ctl.tok(d[k]);
+                    ctl.tok(nxt);
+                    ++out.cycles; out.accepted += a;
+                    y = nxt;
+                    ph = m.h_n(0);
+                    pt.assign(d.begin(), d.begin() + a); pt.push_back(y);
+                }
+                if (alive && out.n_gen < max_new) {
+                    // Context full fallback: leave clean
+                }
+                // Feed final pending MTP pairs so next turn's prefix cache has complete MTP KV + hpend_!
+                if (out.cycles > 0 && !pt.empty() && m.n_past() == (int) cur_.size()) {
+                    const int np = (int) pt.size() - 1;
+                    G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(np), (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, m.stream()));
+                    if (np > 0) m.mtp(ph, pt.data(), np, m.n_past() - np, false);
+                }
+            } else {
+                for (int step = 0; step < max_new; ++step) {
+                    smp.accept(y);
+                    if (!emit_tok(y, true)) break;
+                    if (keep_mtp) m.mtp(m.hpend(), &y, 1, m.n_past(), false);
+                    m.decode(y);
+                    cur_.push_back(y);
+                    if (dfl_ && dctx_.hi == m.n_past() - 1) { dfl_->ingest(dctx_, m.tap_buf(), 1, m.n_past() - 1); dfl_cur_ = cur_; }
+                    y = pick_row(m.logits_n(0));
+                }
+            }
+            out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+        } catch (...) {
+            m.reset(); cur_.clear();
+            dctx_.reset(); dfl_cur_.clear(); defer_tap_ = false;
+            throw;
+        }
+        if (out.cycles > 0) {
+            fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s | %s %ld cyc, %.2f acc/cyc\n",
+                    out.n_prompt, out.n_reused, out.t_prompt, out.n_gen, out.finish.c_str(),
+                    out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0,
+                    dfl_ ? "dfl" : "mtp", (long) out.cycles, (double) out.accepted / out.cycles);
+        } else {
+            fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
+                    out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        }
+        on_text(out.text, true);
+        return out;
+    }
+private:
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<NemoChonk> m_;
+    std::unique_ptr<NemoDFlash2> dfl_;
+    NemoDFlash2Ctx dctx_;
+    std::vector<int32_t> dfl_cur_;
+    bool defer_tap_ = false;
+    std::unique_ptr<CheckpointStore> ck_;
+    std::vector<int32_t> cur_;
+    SuffixIndex sfx_;
+    LookupCtl lkc_;
+    int n_ctx_;
+    int mtp_d_ = 0;
+    float mtp_gap_ = 0.0f;
+    int draft_vocab_ = 0;
+    bool spec_on_ = true;
+    int dev_ = 0;
+    std::mutex mu_;
+};
+
 // Inkling 2 Mini with --slots N > 1: Engine's scheduler for Inkling. One engine thread owns the GPU: a new request takes
 // the idle slot sharing the longest prefix with its prompt (else the least recently used), restores that slot's longest
 // checkpoint if needed and prefills the rest (the other slots wait for it); then every step the active slots decode
@@ -3393,7 +3870,16 @@ int main(int argc, char ** argv) {
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER && arch != Arch::NEMOCHONK) throw std::runtime_error("unsupported architecture");
+        if (arch == Arch::NEMOCHONK) {
+            ink_dev = ink_card(cards_arg);
+            if (ink_dev) G9_CK(hipSetDevice(ink_dev));
+            if (n_slots > 1) fprintf(stderr, "g9-server: NemoChonk: one slot\n");
+            n_slots = 1;
+            if (kv_type) fprintf(stderr, "g9-server: NemoChonk: split Q8_0 KV cache is always used (--kv ignored)\n");
+            kv_type = 0;
+            if (!ctx_given) n_ctx = std::min(32768, mc.nemo.n_ctx_train);
+        }
         if (arch == Arch::GLIMMER) {
             if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
             n_slots = 1;
@@ -3441,6 +3927,29 @@ int main(int argc, char ** argv) {
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
+        if (mc.arch == Arch::NEMOCHONK) {
+            if (dflash_path.empty() && !mtp_file.empty() && mtp_file != "none") {
+                GGUFFile df;
+                df.open(mtp_file);
+                if (df.arch() == "dflash") { dflash_path = mtp_file; mtp_file.clear(); }
+            }
+            if (mtp_d == 0 && !dflash_path.empty()) dflash_path.clear();
+            if (!dflash_path.empty()) {
+                dfl_n_max = std::max(1, std::min(NemoChonk::NMAX - 1, dfl_n_max > 0 ? dfl_n_max : (NemoChonk::NMAX - 1)));
+                mtp_d = dfl_n_max;
+                draft_vocab = vocab_arg;
+            } else {
+                const MtpHead hd = resolve_mtp_head(argv[1], ff, mc.nemo, mtp_file);
+                const bool has_hd = !hd.path.empty() || ff.find("blk." + std::to_string(mc.nemo.n_layer) + ".nextn.eh_proj.weight") != nullptr;
+                MtpSettings ms{};
+                if (has_hd || mtp_d > 0 || !mtp_file.empty()) {
+                    fprintf(stderr, "g9-server: %s\n", mtp_settings(hd, has_hd, mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
+                }
+                mtp_d = std::min(ms.depth, NemoChonk::NMAX - 1);
+                mtp_gap = ms.gap; draft_vocab = ms.vocab; spec_on = ms.spec;
+                mtp_file = mtp_d > 0 ? hd.path : "";
+            }
+        }
         if (mc.arch == Arch::QWEN35) {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model)
             const MtpHead hd = resolve_mtp_head(argv[1], ff, mc.qwen, mtp_file);
             MtpSettings ms{};
@@ -3494,6 +4003,7 @@ int main(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
+        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoEngine>(argv[1], n_ctx, mtp_d, mtp_file, mtp_gap, draft_vocab, spec_on, ink_dev, dflash_path, dfl_n_max);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -3523,11 +4033,11 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : glim ? "muse-glimmer" : "qwen35", kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
+    const std::string arch_name = arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : glim ? "muse-glimmer" : "qwen35";
     const int64_t model_bytes = file_size(argv[1]);
     std::string digest;   // Ollama lists a sha256 digest: a stable stand-in from the path and size (no hashing of GBs)
     {

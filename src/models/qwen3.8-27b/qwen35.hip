@@ -2527,6 +2527,11 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
     out[t * os + i] = a + sh[t * os + i] * sg[t];
 }
 
+__global__ void k_moe_add_shexp(const float * __restrict__ sh, const float * __restrict__ sg, float * __restrict__ out, int n, int64_t os) {
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (i < n) out[t * os + i] += sh[t * os + i] * sg[t];
+}
+
 #include "qwen4_vision_rope.inc"
 #include "qwen4.inc"
 
@@ -2861,8 +2866,20 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         const int b = t.name.rfind("blk.", 0) == 0 ? slice_index(blk_index(t.name)) : -1;
         return !(t.name.rfind("blk.", 0) == 0 && (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)));
     });
-    if (o.share) w_.share(o.share->w_);
-    else w_.load(f, is_mat,
+    const int spill_pct = getenv("G9_SPILL_PCT") ? std::max(0, std::min(100, atoi(getenv("G9_SPILL_PCT")))) : 0;
+    const bool use_spill = spill_pct > 0 && c.moe && !c.gate_up_merged && !split_ && !comm_ && !rs_ && !o.share;
+    auto is_spill_exp = [&](const TensorInfo & t) -> bool {
+        if (!use_spill || t.name.rfind("blk.", 0) != 0) return false;
+        const int b = slice_index(std::stoi(t.name.substr(4)));
+        if (b < 0 || b >= n_trunk) return false;
+        return t.name.find(".ffn_gate_exps.weight") != std::string::npos ||
+               t.name.find(".ffn_up_exps.weight")   != std::string::npos ||
+               t.name.find(".ffn_down_exps.weight") != std::string::npos;
+    };
+    if (o.share) {
+        w_.share(o.share->w_);
+        spill_ = o.share->spill_;
+    } else w_.load(f, is_mat,
         [&](const TensorInfo & t) {
             if (ts_rank_ == 1 && !rs_ && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
             if (t.name == "token_embd.weight") return !tied;
@@ -2872,8 +2889,42 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 const int b = slice_index(std::stoi(t.name.substr(4)));
                 if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
             }
+            if (is_spill_exp(t)) return true;
             return far_layer(t);
-        }, true, cut, ts_rank_, split_ || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
+        }, true, cut, ts_rank_, split_ || comm_ || use_spill ? std::set<std::string>{} : q4_r11_names(f, c));
+    if (use_spill) {
+        spill_ = std::make_shared<SpillMoe>();
+        std::vector<std::vector<uint64_t>> prof_counts;
+        if (const char * pp = getenv("G9_EXP_PROFILE"); pp && *pp) {
+            if (spill_->load_profile(pp, prof_counts))
+                fprintf(stderr, "qwen35: SpillMoe loaded expert profile %s\n", pp);
+        }
+        const int n_hbm = (int) ((int64_t) c.n_expert * (100 - spill_pct) / 100);
+        for (int il = 0; il < n_trunk; ++il) {
+            const auto & tu = f.at(L(il, "ffn_up_exps.weight"));
+            const auto & tg = f.at(L(il, "ffn_gate_exps.weight"));
+            const auto & td = f.at(L(il, "ffn_down_exps.weight"));
+            SpillLayerSpec sp;
+            sp.layer_id  = il;
+            sp.n_expert  = c.n_expert;
+            sp.n_hbm     = n_hbm;
+            sp.K_in      = c.n_embd;
+            sp.N_ff      = c.expert_ff;
+            sp.gated     = true;
+            sp.clamp     = 0.0f;
+            sp.type_up   = tu.type;
+            sp.type_gate = tg.type;
+            sp.type_down = td.type;
+            sp.raw_up    = f.data(tu);
+            sp.raw_gate  = f.data(tg);
+            sp.raw_down  = f.data(td);
+            if (il < (int) prof_counts.size() && (int) prof_counts[il].size() == c.n_expert)
+                sp.init_counts = prof_counts[il];
+            spill_->add_layer(sp);
+        }
+        fprintf(stderr, "qwen35: SpillMoe active (G9_SPILL_PCT=%d%% -> %d/%d experts/layer in HBM2, VRAM=%.2f GB, HostRAM=%.2f GB)\n",
+                spill_pct, n_hbm, c.n_expert, spill_->total_vram_bytes() / 1e9, spill_->total_ram_bytes() / 1e9);
+    }
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
     for (int d : {dev_far_, -1}) {
         if (d >= 0 && !split_) continue;
@@ -3296,6 +3347,10 @@ void Qwen35::lora_add(const std::string & name, const float * x, int64_t ldx, fl
 }
 
 Qwen35::~Qwen35() {
+    if (spill_ && !o_.share) {
+        if (const char * pp = getenv("G9_EXP_PROFILE"); pp && *pp) spill_->save_profile(pp);
+        spill_->print_stats();
+    }
     if (ts_) {
         ts_->worker.reset();
         G9_CK(hipSetDevice(ts_->comm.dev[1]));
@@ -3763,6 +3818,61 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
 //   sigmoid(ffn_gate_inp_shexp . x); t_ = the weighted expert sum + the scaled shared expert
 // nt <= mv_cols_ (decode, forward_n, decode_batch, short MTP runs): the (token, slot) pairs as nt K rows, ids read on
 // the device (mv_q8_ids, no host sync). A prefill chunk: the ids to the host, rows grouped by expert (Inkling::moe).
+void Qwen35::layer_moe_spill(int il, int nt) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, K = c.n_expert_used, NE = c.n_expert;
+    const float * Wr32 = c.qwen4 ? Vv(L(il, "ffn_gate_inp.weight")) : nullptr;
+    const DevMat * Wrp = Wr32 ? nullptr : &M(L(il, "ffn_gate_inp.weight"));
+    const float * x = xn_.as<float>();
+    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
+
+    static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;
+    if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0) {
+        const dim3 g32((NE + 31) / 32, (nt + 31) / 32);
+        k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, mlog_.as<float>());
+    } else if (Wr32) {
+        k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wr32, x, E, NE, mlog_.as<float>());
+    } else {
+        mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
+    }
+    int * ids = msel_.as<int>();
+    float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
+    if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    else         k_moe_route <<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+
+    if (nt <= mv_cols_) {
+        // 1. Ring CPU doorbell FIRST so cold experts start computing immediately
+        spill_->ring(il, ids, wts, x, nt, K, st_);
+        // 2. Run hot HBM2 experts on GPU directly into t_
+        spill_->run_hot_gpu(il, ids, wts, q8_.p, E / QK8, mhq_.p, mdn_.as<float>(), t_.as<float>(), E, nt, K, false, st_);
+        // 3. Run GPU shared expert BEFORE merge() to overlap even more GPU work with CPU cold experts!
+        bool shx = false;
+        static const bool shslow = getenv("G9_SHEXP_SLOW") != nullptr;
+        if (c.qwen4 && !shslow && !lora_has_shexp(il) && q8_src_ == x) {
+            const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));
+            const int FS = (int) Su.L.N;
+            if (Sg.quant() && Su.quant() && Sd.quant() && FS <= c.n_ff && FS % 256 == 0 && Sg.L.N == FS && Sd.L.K == FS) {
+                if (nt > 1 || !mv_q8_pair(Sg, q8_.p, fg_.as<float>(), Su, q8_.p, fu_.as<float>(), st_)) {
+                    mv_q8(Sg, 0, q8_.p, E / QK8, fg_.as<float>(), FS, nt, st_);
+                    mv_q8(Su, 0, q8_.p, E / QK8, fu_.as<float>(), FS, nt, st_);
+                }
+                k_swiglu_q8<<<dim3(FS / 256, nt), 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), FS, FS, (block_q8_1 *) q8b_.p);
+                mv_q8(Sd, 0, q8b_.p, FS / QK8, msh_.as<float>(), E, nt, st_);
+                shx = true;
+            }
+        }
+        if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
+        // 4. Wait for CPU cold experts and merge into t_, then add gated shared expert
+        spill_->merge(il, t_.as<float>(), E, nt, false, st_);
+        k_moe_add_shexp<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(msh_.as<float>(), sg, t_.as<float>(), E, E);
+    } else {
+        // PrefillSpan: hot HBM2 Mmqk + triple-buffered PCIe Gen4 DMA + GPU v4 pack + Mmqk
+        spill_->prefill_layer(il, ids, wts, q8_.p, nt, K, t_.as<float>(), E, false, st_);
+        ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
+        k_moe_add_shexp<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(msh_.as<float>(), sg, t_.as<float>(), E, E);
+    }
+}
+
 void Qwen35::layer_moe(int il, int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
@@ -3771,6 +3881,7 @@ void Qwen35::layer_moe(int il, int nt) {
         if (!q4_moe_rs(il, nt)) throw std::runtime_error("row split: these expert types are not supported");
         return;
     }
+    if (spill_ && spill_->has_layer(il)) { layer_moe_spill(il, nt); return; }
     if (c.qwen4 && q4_moe(il, nt)) return;
     const int Fr = rs ? F / 2 : F, Er = rs ? E / 2 : E;   // rows of gate / up and of down held here
     // row split: SwiGLU writes this card's half rows to myq_ (free by then), both halves meet in mhq_
@@ -4629,6 +4740,7 @@ void Qwen35::commit(int a) {
     n_past_ += a;
     last_n_ = 0;
     kvh_flush();
+    if (spill_) spill_->step_done(st_);
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {

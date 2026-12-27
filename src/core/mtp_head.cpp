@@ -114,6 +114,70 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
     return h;
 }
 
+static std::string mismatch_nemo(const std::string & path, const GGUFFile & f, const NemoChonkConfig & c, MtpHead * h) {
+    GGUFFile m;
+    try { m.open(path); } catch (const std::exception & e) { return std::string("unreadable (") + e.what() + ")"; }
+    if (m.arch() != f.arch()) return "architecture " + m.arch() + ", the model is " + f.arch();
+    const int64_t ne = m.get_int(".embedding_length", -1);
+    if (ne != c.n_embd) return "n_embd " + std::to_string(ne) + ", the model has " + std::to_string(c.n_embd);
+    const std::string blk = "blk." + std::to_string(c.n_layer) + ".nextn.eh_proj.weight";
+    if (!m.find(blk)) return "no " + blk + " (not an MTP head for this model)";
+    if (h) {
+        h->depth = (int) m.get_int("ruby.mtp.depth", 0);
+        h->gap = (float) m.get_f("ruby.mtp.gap", 0.0);
+        h->vocab = (int) m.get_int("ruby.mtp.draft_vocab", 0);
+    }
+    return "";
+}
+
+MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const NemoChonkConfig & c, const std::string & arg) {
+    MtpHead h;
+    if (arg == "none") { h.note = "--mtp-file none: no separate head"; return h; }
+    if (!arg.empty()) {
+        const std::string why = mismatch_nemo(arg, f, c, &h);
+        if (!why.empty()) throw std::runtime_error("--mtp-file " + arg + ": " + why + "; not loaded");
+        h.path = arg;
+        h.def_depth = 1;
+        return h;
+    }
+    std::error_code ec;
+    fs::path dir = fs::path(model_path).parent_path();
+    if (dir.empty()) dir = ".";
+    const fs::path self = fs::weakly_canonical(model_path, ec);
+    std::vector<std::string> cand;
+    for (const auto & e : fs::directory_iterator(dir, ec)) {
+        const std::string n = e.path().filename().string();
+        if (n.size() > 9 && n.rfind("mtp-", 0) == 0 && n.compare(n.size() - 5, 5, ".gguf") == 0 && e.is_regular_file(ec) &&
+            fs::weakly_canonical(e.path(), ec) != self)
+            cand.push_back(e.path().string());
+    }
+    if (cand.empty()) return h;
+    std::sort(cand.begin(), cand.end());
+    std::vector<std::string> ok;
+    MtpHead pick;
+    for (const auto & p : cand) {
+        MtpHead t;
+        const std::string why = mismatch_nemo(p, f, c, &t);
+        if (!why.empty()) { h.note += (h.note.empty() ? "" : "; ") + ("skipped " + p + ": " + why); continue; }
+        ok.push_back(p);
+        pick = t;
+        pick.path = p;
+    }
+    if (ok.size() > 1) {
+        std::string l;
+        for (const auto & p : ok) l += (l.empty() ? "" : ", ") + p;
+        h.note += (h.note.empty() ? "" : "; ") + ("several MTP head files match the model (" + l + "): none loaded, pass --mtp-file");
+        return h;
+    }
+    if (ok.size() == 1) {
+        pick.autop = true;
+        pick.note = h.note;
+        pick.def_depth = 1;
+        return pick;
+    }
+    return h;
+}
+
 std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
                          bool greedy, MtpSettings & s) {
     const bool rec = !h.path.empty();   // recommendations come only from a head file in use

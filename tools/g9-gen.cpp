@@ -7,6 +7,8 @@
 #include "inkling.h"
 #include "flint.h"
 #include "flint_spec.h"
+#include "nemochonk.h"
+#include "nemo_dflash2.h"
 #include "glimmer.h"
 #include "glimmer_chat.h"
 #include "../src/models/muse-glimmer/dflash2.h"
@@ -592,6 +594,568 @@ int main(int argc, char ** argv) {
         else if (mtp_d > 0) dfl_n_max = std::min(dfl_n_max, mtp_d);
         return run_glimmer(f, mc.glim, tx, toks, prompt, argv[1], chat, pfile, n_gen, n_ctx, sp, check_n, check_pf_, pp, lookup, dflash,
                            dfl_n_max, batch || depth || !image.empty());
+    }
+    if (mc.arch == Arch::NEMOCHONK) {
+        if (batch || !image.empty()) { fprintf(stderr, "g9-gen: NemoChonk does not support --batch or --image\n"); return 1; }
+        // Support --dflash-file / --dflash (or --mtp-file pointing to a dflash GGUF)
+        if (dflash.empty() && !mtp_file.empty() && mtp_file != "none") {
+            GGUFFile df;
+            df.open(mtp_file);
+            if (df.arch() == "dflash") { dflash = mtp_file; mtp_file.clear(); }
+        }
+        if (mtp_d == 0) dflash.clear();
+        const bool batchy = check_n || check_pf_ || pp > 0;
+        if (batchy) dflash.clear();
+        MtpSettings ms{};
+        std::string nemo_mtp_path;
+        if (dflash.empty()) {
+            try {
+                const MtpHead hd = resolve_mtp_head(argv[1], f, mc.nemo, mtp_file);
+                const bool has_hd = !hd.path.empty() || f.find("blk." + std::to_string(mc.nemo.n_layer) + ".nextn.eh_proj.weight") != nullptr;
+                const int d_req = (batchy && mtp_d < 0) ? 0 : mtp_d;
+                if (has_hd || mtp_d > 0 || !mtp_file.empty()) {
+                    fprintf(stderr, "g9-gen: %s\n", mtp_settings(hd, has_hd, d_req, mtp_gap, draft_vocab, true, sp.temp <= 0, ms).c_str());
+                }
+                mtp_d = ms.depth;
+                nemo_mtp_path = mtp_d > 0 ? hd.path : "";
+            } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+        } else {
+            mtp_d = 0;
+        }
+        NemoChonkOptions no;
+        no.n_ctx = std::max(n_ctx, (int) toks.size() + n_gen + NemoChonk::NMAX);
+        if (pp > 0) no.n_ctx = std::max(no.n_ctx, depth + pp + 64);
+        if (check_pf_) no.all_logits = true;
+        const int dfl_cap_full = getenv("G9_DFL_FULL_CAP") ? std::max(512, atoi(getenv("G9_DFL_FULL_CAP")))
+                                                           : std::min(std::max(no.n_ctx, 4096), 16384);
+        if (!dflash.empty()) {
+            struct stat sd{};
+            if (stat(dflash.c_str(), &sd) != 0) { fprintf(stderr, "g9-gen: cannot read %s\n", dflash.c_str()); return 1; }
+            const int pf_ch = no.prefill_chunk > 0 ? no.prefill_chunk : (no.n_ctx >= 65536 ? 2048 : no.n_ctx >= 8192 ? 1536 : 1024);
+            no.extra_vram_reserve = NemoDFlash2::estimate_vram_bytes((size_t) sd.st_size, mc.nemo.n_vocab, dfl_cap_full)
+                                  + (size_t) pf_ch * nc_dfl2::TW * 4 + (64ULL << 20);
+        } else if (mtp_d > 0) {
+            no.load_mtp = true;
+            no.mtp_path = nemo_mtp_path;
+            no.mtp_vocab = ms.vocab;
+        }
+        try {
+            vram_limit_from_env();
+            NemoChonk m(f, mc.nemo, no);
+            const int V = m.n_vocab();
+            std::unique_ptr<NemoDFlash2> dfl;
+            NemoDFlash2Ctx dctx;
+            bool defer_tap = false;
+            if (!dflash.empty()) {
+                NemoDFlash2Target tg;
+                const TensorInfo * emb_t = &f.at("token_embd.weight");
+                tg.embed = [&f, emb_t](int32_t id, float * row) { embed_row(f, *emb_t, id, row); };
+                tg.lm_head = [&m](const float * h, const void * hq8, int rows, float * lg, int64_t ld, int nv, hipStream_t st) {
+                    m.lm_head_raw(h, hq8, rows, lg, ld, nv, st);
+                };
+                NemoDFlash2::Opts dop;
+                dop.n_max = std::max(1, std::min(NemoChonk::NMAX - 1, dfl_n_max > 0 ? dfl_n_max : (NemoChonk::NMAX - 1)));
+                dop.cap_full = dfl_cap_full;
+                dop.draft_vocab = draft_vocab > 0 ? draft_vocab : (getenv("G9_SPEC_VOCAB") ? atoi(getenv("G9_SPEC_VOCAB")) : 131072);
+                dfl = std::make_unique<NemoDFlash2>(dflash, V, tg, m.stream(), dop);
+                m.set_dflash_taps(dfl->taps(), nc_dfl2::NTAP);
+                m.on_tap = [&](const float * rows, int n, int pos0) {
+                    if (!defer_tap) dfl->ingest(dctx, rows, n, pos0);
+                };
+            }
+            print_vram_use("g9-gen");
+            const bool fake_d = getenv("G9_BENCH_FAKE_DEPTH") && atoi(getenv("G9_BENCH_FAKE_DEPTH")) != 0;
+            auto fill = [&](int n, uint32_t r, bool keep_mtp = false) {
+                std::vector<int32_t> rt(n);
+                for (auto & t : rt) { r = r * 1664525u + 1013904223u; t = (int32_t) (r % (uint32_t) V); }
+                m.prefill(rt.data(), n, nullptr, keep_mtp);
+            };
+            if (pp > 0) {
+                m.set_promote(false);
+                const int n_runs = getenv("G9_PP_RUNS") ? std::max(1, atoi(getenv("G9_PP_RUNS"))) : 3;
+                for (int run = 0; run < n_runs; ++run) {
+                    m.reset();
+                    if (depth > 0) {
+                        if (fake_d) m.seed_bench_depth(depth);
+                        else fill(depth, 777u);
+                        G9_CK(hipStreamSynchronize(m.stream()));
+                    }
+                    auto a = clk::now();
+                    fill(pp, 12345u, mtp_d > 0 && m.has_mtp());
+                    G9_CK(hipStreamSynchronize(m.stream()));
+                    const double s = std::chrono::duration<double>(clk::now() - a).count();
+                    fprintf(stderr, "pp%d @ depth %d run %d: %.3f s (%.1f tok/s)\n", pp, depth, run, s, pp / s);
+                }
+                return 0;
+            }
+            if (check_pf_) {
+                std::vector<std::vector<float>> la;
+                std::vector<float> row(V), all((size_t) toks.size() * V);
+                for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+                m.reset();
+                m.prefill(toks.data(), (int) toks.size(), all.data());
+                return check_pf(la, all, V);
+            }
+            if (check_n) {
+                m.set_promote(false);
+                if (depth > 0) { fill(depth, 777u); G9_CK(hipStreamSynchronize(m.stream())); }
+                std::vector<std::vector<float>> la;
+                std::vector<float> row(V);
+                for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+                m.reset();
+                if (depth > 0) { fill(depth, 777u); G9_CK(hipStreamSynchronize(m.stream())); }
+                size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
+                while (s < toks.size()) {
+                    const int n = (int) std::min<size_t>(NemoChonk::NMAX - it % (NemoChonk::NMAX - 1), toks.size() - s);
+                    m.forward_n(&toks[s], n);
+                    G9_CK(hipStreamSynchronize(m.stream()));
+                    for (int i = 0; i < n; ++i) {
+                        m.row_to_host(m.logits_n(i), row.data());
+                        int nb = 0;
+                        for (int v = 0; v < V; ++v) if (row[v] != la[s + i][v]) { ++nb; md = std::max(md, (double) std::fabs(row[v] - la[s + i][v])); }
+                        bad += nb != 0; ++cols;
+                    }
+                    const int a = (it++ & 1) ? std::max(1, n / 2) : n;
+                    m.commit(a);
+                    s += a;
+                }
+                printf("check-n: %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n", bad, cols, md, bad ? "FAIL" : "PASS");
+                return bad ? 1 : 0;
+            }
+            if (depth > 0) {
+                if (fake_d) m.seed_bench_depth(depth);
+                else fill(depth, 777u, mtp_d > 0 && m.has_mtp());
+                G9_CK(hipStreamSynchronize(m.stream()));
+            }
+            if (dfl) {
+                constexpr int NM = NemoChonk::NMAX;
+                const int P = (int) toks.size();
+                auto t0 = clk::now();
+                const int keep_win = std::max(nc_dfl2::CAP_SWA, dfl->cap_full());
+                if (P > keep_win) {
+                    const int ch = m.pchunk();
+                    for (int a = 0; a < P; a += ch) {
+                        const int cnt = std::min(ch, P - a);
+                        m.set_tap_enabled(a + cnt > P - keep_win);
+                        m.prefill(toks.data() + a, cnt);
+                    }
+                    m.set_tap_enabled(true);
+                } else {
+                    m.prefill(toks.data(), P);
+                }
+                int32_t y = 0; float yv = 0;
+                Sampler smp(sp, V);
+                for (int32_t t : toks) smp.accept(t);
+                smp.begin_reply();
+                const bool greedy = sp.temp <= 0.0f;
+                std::vector<float> lg(greedy ? 0 : V);
+                if (greedy) {
+                    m.topk_to_host(1, &y, &yv);
+                } else {
+                    m.logits_to_host(lg.data());
+                    y = smp.sample(lg.data());
+                }
+                auto t1 = clk::now();
+                if (!chat && !pfile) printf("%s", prompt.c_str());
+                fflush(stdout);
+
+                int n_out = 0;
+                long cycles = 0, dr_tot = 0, acc_tot = 0, n_sfx = 0, n_sfx_acc = 0;
+                double dfl_ms = 0.0;
+                std::vector<int> hist(NM, 0);
+                bool done = false;
+                auto emit = [&](int32_t t) {
+                    if (tx.is_eog(t) || n_out >= n_gen) { done = true; return; }
+                    printf("%s", tx.piece(t).c_str()); fflush(stdout); ++n_out;
+                };
+                emit(y);
+                const bool sfx_on = !getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0;
+                const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+                std::vector<int32_t> hs;
+                SuffixIndex sfx;
+                if (sfx_on) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
+
+                std::vector<int32_t> d(NM), in(NM), ys(NM), nd_buf(NM);
+                std::vector<float> vs(NM);
+                std::vector<int32_t> cids((size_t) NM * nc_dfl2::TOP);
+                std::vector<float> cprobs((size_t) NM * nc_dfl2::TOP);
+                uint64_t rng = sp.seed ? (uint64_t) sp.seed : 0x9e3779b97f4a7c15ULL;
+                auto u01 = [&]() -> float {
+                    rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                    return (float) ((rng * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
+                };
+
+                while (!done) {
+                    const int room = std::min({dfl->n_max(), n_gen - n_out, no.n_ctx - m.n_past() - 2});
+                    if (room <= 0) {
+                        if (m.n_past() + 1 >= no.n_ctx) break;
+                        m.decode(y);
+                        if (greedy) m.topk_to_host(1, &y, &yv);
+                        else { m.logits_to_host(lg.data()); y = smp.sample(lg.data()); }
+                        emit(y);
+                        break;
+                    }
+                    int dd = 0;
+                    bool used_sfx = false;
+                    if (greedy && sfx_on && hs.size() > 3) {
+                        const size_t cur_n = hs.size() - 1;
+                        sfx.sync(hs.data(), cur_n);
+                        auto hfn = [&](int i) { return hs[i]; };
+                        SuffixIndex::Match sm = sfx.find(hs.data(), cur_n, hfn, (int) hs.size(), nd_buf.data(), room, sfx_min, lookup_img_stop(), true);
+                        if (sm.len >= sfx_min && sm.c > 0) {
+                            dd = std::min(room, sm.c);
+                            std::copy(nd_buf.begin(), nd_buf.begin() + dd, d.begin());
+                            used_sfx = true;
+                        }
+                    }
+                    if (dd == 0 && dctx.hi == m.n_past()) {
+                        const auto ta = clk::now();
+                        dfl->draft_queue(dctx, y, m.n_past(), room);
+                        if (greedy) {
+                            dd = dfl->draft_finish_greedy(d.data());
+                        } else {
+                            dd = dfl->draft_finish_sampled(d.data(), cids.data(), cprobs.data(),
+                                                           sp.temp, sp.top_p, sp.min_p, sp.top_k, rng);
+                        }
+                        dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                    }
+                    in[0] = y;
+                    for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+                    defer_tap = true;
+                    m.forward_n(in.data(), dd + 1);
+                    int a = 0;
+                    int32_t nxt = 0;
+                    if (greedy) {
+                        m.topk_rows(m.logits_n(0), V, dd + 1, 1, ys.data(), vs.data());
+                        while (a < dd && d[a] == ys[a]) ++a;
+                        nxt = ys[a];
+                    } else {
+                        // Exact lossless speculative rejection sampling against target distribution
+                        const float inv_t = 1.0f / std::max(sp.temp, 1e-6f);
+                        bool rejected = false;
+                        for (int r = 0; r < dd; ++r) {
+                            m.row_to_host(m.logits_n(r), lg.data());
+                            float mx = -INFINITY;
+                            for (int v = 0; v < V; ++v) if (lg[v] > mx) mx = lg[v];
+                            std::vector<std::pair<float, int32_t>> cand;
+                            cand.reserve(256);
+                            const float cut_minp = sp.min_p > 0.0f ? (mx + logf(sp.min_p) / inv_t) : (mx - 18.0f / inv_t);
+                            for (int v = 0; v < V; ++v) {
+                                if (lg[v] >= cut_minp) cand.push_back({expf((lg[v] - mx) * inv_t), v});
+                            }
+                            if (cand.empty()) cand.push_back({1.0f, 0});
+                            std::sort(cand.begin(), cand.end(), [](const auto & x, const auto & y2) { return x.first > y2.first; });
+                            if (sp.top_k > 0 && (int) cand.size() > sp.top_k) cand.resize((size_t) sp.top_k);
+                            float sum_p = 0.0f;
+                            for (auto & c : cand) sum_p += c.first;
+                            const float inv_p = 1.0f / std::max(sum_p, 1e-30f);
+                            for (auto & c : cand) c.first *= inv_p;
+                            if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+                                float cum = 0.0f; size_t keep = 0;
+                                while (keep < cand.size()) { cum += cand[keep++].first; if (cum >= sp.top_p) break; }
+                                cand.resize(std::max<size_t>(1, keep));
+                                float rs = 0.0f; for (auto & c : cand) rs += c.first;
+                                for (auto & c : cand) c.first /= std::max(rs, 1e-30f);
+                            }
+                            float p_d = 0.0f;
+                            for (auto & c : cand) if (c.second == d[r]) { p_d = c.first; break; }
+                            float q_d = 0.0f;
+                            for (int j = 0; j < nc_dfl2::TOP; ++j) if (cids[r * nc_dfl2::TOP + j] == d[r]) { q_d = cprobs[r * nc_dfl2::TOP + j]; break; }
+                            if (q_d > 0.0f && (p_d >= q_d || u01() * q_d < p_d)) {
+                                ++a;
+                            } else {
+                                // Sample exact residual max(0, p - q)
+                                float res_sum = 0.0f;
+                                for (auto & c : cand) {
+                                    float qv = 0.0f;
+                                    for (int j = 0; j < nc_dfl2::TOP; ++j) if (cids[r * nc_dfl2::TOP + j] == c.second) { qv = cprobs[r * nc_dfl2::TOP + j]; break; }
+                                    c.first = std::max(0.0f, c.first - qv);
+                                    res_sum += c.first;
+                                }
+                                float target_u = u01() * res_sum, acc_u = 0.0f;
+                                nxt = cand[0].second;
+                                for (auto & c : cand) { acc_u += c.first; if (target_u <= acc_u) { nxt = c.second; break; } }
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if (!rejected) {
+                            m.row_to_host(m.logits_n(dd), lg.data());
+                            nxt = smp.sample(lg.data());
+                        }
+                    }
+                    m.commit(a + 1);
+                    defer_tap = false;
+                    dfl->ingest(dctx, m.tap_buf(), a + 1, m.tap_pos0());
+                    ++cycles; dr_tot += dd; acc_tot += a; ++hist[std::min(a, NM - 1)];
+                    if (used_sfx) { ++n_sfx; n_sfx_acc += a; }
+                    for (int k = 0; k < a && !done; ++k) { emit(d[k]); if (sfx_on) hs.push_back(d[k]); }
+                    y = nxt;
+                    if (!done) { emit(y); if (sfx_on) hs.push_back(y); }
+                }
+                auto t2 = clk::now();
+                const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+                fprintf(stderr, "\n\nprefill %d tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", P, tp, P / tp, n_out, tg, n_out / tg);
+                fprintf(stderr, "dflash2: %ld cycles, %.2f drafts, %.2f accepted/cycle (%.1f%%), %.2f tok/cycle | draft %.2f ms/cyc, wall %.2f ms/cyc | hist:",
+                        cycles, (double) dr_tot / std::max(1L, cycles), (double) acc_tot / std::max(1L, cycles),
+                        100.0 * acc_tot / std::max(1L, dr_tot), (double) (acc_tot + cycles) / std::max(1L, cycles),
+                        dfl_ms / std::max(1L, cycles), tg * 1e3 / std::max(1L, cycles));
+                for (int k = 0; k < NM; ++k) fprintf(stderr, " %d", hist[k]);
+                if (n_sfx > 0) fprintf(stderr, " | suffix %ld cyc (%ld acc)", n_sfx, n_sfx_acc);
+                fprintf(stderr, "\n");
+                return 0;
+            }
+            if (mtp_d > 0) {
+                constexpr int NM = NemoChonk::NMAX;
+                if (!m.has_mtp()) { fprintf(stderr, "g9-gen: no NemoChonk MTP head loaded (pass --mtp-file)\n"); return 1; }
+                if (mtp_d > NM - 1) { fprintf(stderr, "g9-gen: --mtp 1..%d\n", NM - 1); return 1; }
+                if (sp.temp > 0) fprintf(stderr, "g9-gen: --mtp decodes greedy (temp ignored)\n");
+                const hipStream_t st = m.stream();
+                auto t0 = clk::now();
+                const int P = (int) toks.size();
+                m.prefill(toks.data(), P, nullptr, true);
+                int32_t y = 0; float yv = 0;
+                m.topk_to_host(1, &y, &yv);
+                auto t1 = clk::now();
+                if (!chat && !pfile) printf("%s", prompt.c_str());
+                fflush(stdout);
+
+                const float * ph = m.hpend();
+                std::vector<int32_t> pt{y};
+                int n_out = 0, cycles = 0, acc_tot = 0;
+                std::vector<int> hist(NM, 0);
+                bool done = false;
+                auto emit = [&](int32_t t) {
+                    if (tx.is_eog(t) || n_out >= n_gen) { done = true; return; }
+                    printf("%s", tx.piece(t).c_str()); fflush(stdout); ++n_out;
+                };
+                emit(y);
+                std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
+                std::vector<float> vs(NM);
+
+                // Adaptive controller: adapt depth 1<->2 ONLY when mtp_d == 2 & spec enabled (explicit --mtp 3/4 uses fixed depth!)
+                SpecCtl ctl;
+                const bool auto_adapt = (mtp_d == 2 && ms.spec);
+                ctl.init(mtp_d, auto_adapt, ms.vocab);
+                ctl.ngk = 0; // Always use O(1) SuffixIndex instead of O(N) linear scan (300K-safe!)
+                if (ctl.vfix == 0 && ctl.vcut == 0) ctl.vcut = std::max(0, SpecCtl::envi("G9_SPEC_VOCAB", 131072));
+                ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
+                const bool sfx_on = !getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0;
+                const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+                std::vector<int32_t> hs;
+                SuffixIndex sfx;
+                LookupCtl lkc;
+                long n_sfx = 0, n_sfx_dr = 0, n_sfx_acc = 0;
+                if (sfx_on) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
+
+                const bool prof = getenv("G9_MTP_PROF") != nullptr;
+                const float gap = ms.gap;
+                int32_t tk2[2]; float tv2[2]; long dsum = 0;
+                auto draft = [&](const float * lg, int k) {
+                    if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
+                    m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog());
+                    d[k] = tk2[0];
+                    return tv2[0] - tv2[1] >= gap;
+                };
+                hipEvent_t pe[4] = {}; double pms[7] = {}; bool p3 = false;
+                if (prof) { for (auto & e : pe) G9_CK(hipEventCreate(&e)); G9_CK(hipEventCreate(&m.prof_lm)); }
+                auto el = [](hipEvent_t a, hipEvent_t b) { float ms_v; G9_CK(hipEventElapsedTime(&ms_v, a, b)); return (double) ms_v; };
+                auto pbeg = [&]() { if (prof) { G9_CK(hipEventRecord(pe[0], st)); if (p3) { G9_CK(hipEventSynchronize(pe[0])); pms[6] += el(pe[3], pe[0]); p3 = false; } } };
+                auto pmid = [&]() { if (prof) G9_CK(hipEventRecord(pe[1], st)); };
+                auto pend = [&](int s) {
+                    if (!prof) return;
+                    G9_CK(hipEventRecord(pe[2], st)); G9_CK(hipEventSynchronize(pe[2]));
+                    pms[s] += el(pe[0], m.prof_lm); pms[s + 1] += el(m.prof_lm, pe[1]); pms[s + 2] += el(pe[1], pe[2]);
+                    if (s == 3) { G9_CK(hipEventRecord(pe[3], st)); p3 = true; }
+                };
+
+                while (!done) {
+                    if (m.n_past() + mtp_d + 1 > no.n_ctx) break;
+                    const int np = (int) pt.size();
+                    int sfx_lb = -1, sfx_c = 0;
+                    const auto st0 = clk::now();
+                    if (sfx_on && hs.size() > 3) {
+                        const size_t cur_n = hs.size() - 1;
+                        sfx.sync(hs.data(), cur_n);
+                        auto hfn = [&](int i) { return hs[i]; };
+                        SuffixIndex::Match sm = sfx.find(hs.data(), cur_n, hfn, (int) hs.size(), nd.data(), NM - 1, sfx_min, lookup_img_stop(), true);
+                        if (sm.len > 0 && sm.len < LookupCtl::MIN) {
+                            if (sm.hits < 2 || sm.top_votes * 4 < sm.hits * 3) sm = {};
+                            else sm.c = std::min(sm.c, sm.len);
+                        }
+                        if (sm.len > 0 && sm.c > 0 && m.n_past() + sm.c + 1 <= no.n_ctx) {
+                            sfx_lb = LookupCtl::bucket(sm.len);
+                            sfx_c = sm.c;
+                        }
+                    }
+                    m.mtp_vocab = ctl.draft_vocab();
+                    pbeg();
+                    const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
+                    pmid();
+                    bool more = draft(lgd, 0);
+                    pend(0);
+                    const int32_t md0 = d[0];
+                    int ng = 0;
+                    bool took_sfx = false;
+                    if (sfx_lb >= 0 && nd[0] == md0 && lkc.pick(sfx_lb)) { ng = sfx_c; took_sfx = true; }
+                    else if (sfx_lb >= 0 && nd[0] != md0) sfx_lb = -1;
+                    if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+                    int dd = ng > 0 ? ng : 1;
+                    for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more; ++k) {
+                        pbeg();
+                        lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
+                        pmid();
+                        more = draft(lgd, k); ++dd;
+                        pend(0);
+                    }
+                    dsum += dd;
+                    in[0] = y;
+                    for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+                    pbeg();
+                    m.forward_n(in.data(), dd + 1);
+                    pmid();
+                    m.topk_rows(m.logits_n(0), V, dd + 1, 1, ys.data(), vs.data());
+                    pend(3);
+                    int a = 0;
+                    while (a < dd && d[a] == ys[a]) ++a;
+                    m.commit(a + 1);
+                    ctl.seen(md0, md0 == ys[0], 0, a);
+                    if (sfx_lb >= 0) {
+                        lkc.seen(sfx_lb, took_sfx, a + 1, std::chrono::duration<double, std::milli>(clk::now() - st0).count());
+                        if (took_sfx) { ++n_sfx; n_sfx_dr += ng; n_sfx_acc += a; }
+                    }
+                    ++cycles; acc_tot += a; ++hist[std::min(a, NM - 1)];
+                    for (int k = 0; k < a && !done; ++k) emit(d[k]);
+                    y = ys[a];
+                    if (!done) emit(y);
+                    if (sfx_on) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
+                    for (int k = 0; k < a; ++k) ctl.tok(d[k]);
+                    ctl.tok(y);
+                    ph = m.h_n(0);
+                    pt.assign(d.begin(), d.begin() + a); pt.push_back(y);
+                }
+                auto t2 = clk::now();
+                if (prof) {
+                    for (auto & e : pe) (void) hipEventDestroy(e);
+                    if (m.prof_lm) { (void) hipEventDestroy(m.prof_lm); m.prof_lm = nullptr; }
+                }
+                const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+                fprintf(stderr, "\n\nprefill %d tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", P, tp, P / tp, n_out, tg, n_out / tg);
+                fprintf(stderr, "mtp depth %d: %d cycles, %.2f drafts accepted a cycle (%.1f %%), %.2f tokens a cycle; accepted-count histogram:",
+                        mtp_d, cycles, (double) acc_tot / std::max(1, cycles), 100.0 * acc_tot / std::max(1L, dsum),
+                        (double) (acc_tot + cycles) / std::max(1, cycles));
+                for (int k = 0; k < NM; ++k) fprintf(stderr, " %d", hist[k]);
+                fprintf(stderr, "\n");
+                if (ctl.adapt || ctl.vcut > 0 || ctl.vfix > 0)
+                    fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d), draft vocab %d in %ld\n",
+                            ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.vfix > 0 ? ctl.vfix : ctl.vcut, ctl.n_vcut);
+                if (n_sfx > 0)
+                    fprintf(stderr, "suffix (min %d): %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
+                            sfx_min, n_sfx, n_sfx_dr, n_sfx_acc, 100.0 * n_sfx_acc / std::max(1L, n_sfx_dr));
+                if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
+                if (prof) {
+                    const char * nm[7] = {"draft body", "draft lm_head", "draft top-k", "verify body", "verify lm_head", "verify top-k", "commit + host"};
+                    double tot = 0;
+                    for (double v : pms) tot += v;
+                    fprintf(stderr, "mtp prof, ms a cycle:");
+                    for (int i = 0; i < 7; ++i) fprintf(stderr, " %s %.2f |", nm[i], pms[i] / std::max(1, cycles));
+                    fprintf(stderr, " total %.2f (wall %.2f)\n", tot / std::max(1, cycles), tg * 1e3 / std::max(1, cycles));
+                }
+                return 0;
+            }
+            if (lookup) {
+                // Standalone O(1) SuffixIndex speculative lookup decoding (greedy, no MTP file required!)
+                constexpr int NM = NemoChonk::NMAX;
+                if (sp.temp > 0) fprintf(stderr, "g9-gen: --lookup decodes greedy (temp ignored)\n");
+                auto t0 = clk::now();
+                const int P = (int) toks.size();
+                m.prefill(toks.data(), P);
+                int32_t y = 0; float yv = 0;
+                m.topk_to_host(1, &y, &yv);
+                auto t1 = clk::now();
+                if (!chat && !pfile) printf("%s", prompt.c_str());
+                fflush(stdout);
+                std::vector<int32_t> hs(toks.begin(), toks.end());
+                hs.push_back(y);
+                SuffixIndex sfx;
+                const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+                std::vector<int32_t> nd(NM), in(NM), ys(NM);
+                std::vector<float> vs(NM);
+                int n_out = 0; long n_lk = 0, n_dr = 0, n_acc = 0;
+                bool done = false;
+                auto emit = [&](int32_t t) {
+                    if (tx.is_eog(t) || n_out >= n_gen) { done = true; return; }
+                    printf("%s", tx.piece(t).c_str()); fflush(stdout); ++n_out;
+                };
+                emit(y);
+                while (!done) {
+                    if (m.n_past() + 1 >= no.n_ctx) break;
+                    int ng = 0;
+                    if (hs.size() > 3) {
+                        const size_t cur_n = hs.size() - 1;
+                        sfx.sync(hs.data(), cur_n);
+                        auto hfn = [&](int i) { return hs[i]; };
+                        SuffixIndex::Match sm = sfx.find(hs.data(), cur_n, hfn, (int) hs.size(), nd.data(), NM - 1, sfx_min, lookup_img_stop(), true);
+                        if (sm.len >= sfx_min && sm.c > 0 && m.n_past() + sm.c + 1 <= no.n_ctx) ng = sm.c;
+                    }
+                    if (ng > 0) {
+                        in[0] = y;
+                        for (int k = 0; k < ng; ++k) in[k + 1] = nd[k];
+                        m.forward_n(in.data(), ng + 1);
+                        m.topk_rows(m.logits_n(0), V, ng + 1, 1, ys.data(), vs.data());
+                        int a = 0;
+                        while (a < ng && nd[a] == ys[a]) ++a;
+                        m.commit(a + 1);
+                        ++n_lk; n_dr += ng; n_acc += a;
+                        for (int k = 0; k < a && !done; ++k) { emit(nd[k]); hs.push_back(nd[k]); }
+                        y = ys[a];
+                        if (!done) { emit(y); hs.push_back(y); }
+                    } else {
+                        m.decode(y);
+                        m.topk_to_host(1, &y, &yv);
+                        emit(y);
+                        hs.push_back(y);
+                    }
+                }
+                auto t2 = clk::now();
+                const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+                fprintf(stderr, "\n\nprefill %d tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", P, tp, P / tp, n_out, tg, n_out / tg);
+                fprintf(stderr, "lookup (suffix min %d): %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
+                        sfx_min, n_lk, n_dr, n_acc, 100.0 * n_acc / std::max(1L, n_dr));
+                return 0;
+            }
+            Sampler smp(sp, V);
+            const int K = smp.topk_needed();
+            std::vector<float> lg(K > 0 ? 0 : V);
+            std::vector<int32_t> tki(64); std::vector<float> tkv(64);
+            auto t0 = clk::now();
+            m.prefill(toks.data(), (int) toks.size());
+            for (int32_t t : toks) smp.accept(t);
+            smp.begin_reply();
+            auto next = [&]() {
+                if (K > 0) { m.topk_to_host(K, tki.data(), tkv.data()); return smp.sample_topk(tki.data(), tkv.data(), K); }
+                m.logits_to_host(lg.data()); return smp.sample(lg.data());
+            };
+            int32_t t = next();
+            auto t1 = clk::now();
+            if (!chat && !pfile) printf("%s", prompt.c_str());
+            fflush(stdout);
+            int n = 0;
+            for (; n < n_gen; ++n) {
+                smp.accept(t);
+                if (tx.is_eog(t)) break;
+                printf("%s", tx.piece(t).c_str());
+                fflush(stdout);
+                if (n + 1 >= n_gen) { ++n; break; }
+                m.decode(t);
+                t = next();
+            }
+            auto t2 = clk::now();
+            const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+            fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n",
+                    toks.size(), tp, toks.size() / tp, n, tg, n / tg);
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+        return 0;
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it

@@ -1680,4 +1680,17 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
     }
 }
 
+void Gemm::gemm_f16_tn(const void * A_f16, const void * B_f16, void * C_f16, int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const float one = 1.0f, zero = 0.0f;
+    G9_RB(rocblas_gemm_ex((rocblas_handle) h_, rocblas_operation_transpose, rocblas_operation_none,
+        N, M, K, &one,
+        B_f16, rocblas_datatype_f16_r, K,
+        A_f16, rocblas_datatype_f16_r, K,
+        &zero,
+        C_f16, rocblas_datatype_f16_r, N,
+        C_f16, rocblas_datatype_f16_r, N,
+        rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+}
+
 } // namespace g9

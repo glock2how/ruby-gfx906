@@ -54,10 +54,11 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/lora.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/kernels/lora.hip src/core/model.cpp
+set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/lora.cpp src/core/spill_moe.cpp)
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/mmq_iq.hip src/kernels/moe_iq.hip src/kernels/spill_ring.hip src/kernels/gemm.hip src/kernels/lora.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
-          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip)
+          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip
+          src/models/nemochonk/nemochonk.hip src/models/nemochonk/nemo_dflash2.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
@@ -68,12 +69,15 @@ list(APPEND G9_SOURCES src/kernels/mv_qgrid.hip)
 list(APPEND G9_SOURCES src/kernels/mv_tail4.hip)
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
-target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/models/muse-glimmer src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/models/muse-glimmer src/models/nemochonk src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda ${LCPP}/vendor)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
 set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/kernels/mmq_iq.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/kernels/moe_iq.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/models/nemochonk/nemochonk.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # Glimmer: decode() and forward_n() columns must match bit for bit on every target (g9-gen --check-n)
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
@@ -83,6 +87,9 @@ set_source_files_properties(src/kernels/mv_r22.hip PROPERTIES COMPILE_OPTIONS -f
 set_source_files_properties(src/kernels/mv_qgrid.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_tail4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/lora.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+if (NOT RUBY_PORTABLE)
+    set_source_files_properties(src/core/spill_moe.cpp PROPERTIES COMPILE_OPTIONS "-O3;-march=native")
+endif()
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PRIVATE vendor::hash)
@@ -203,6 +210,19 @@ set_target_properties(g9-pen-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BI
 add_executable(g9-lora-test EXCLUDE_FROM_ALL tools/g9-lora-test.hip)
 target_link_libraries(g9-lora-test PRIVATE g9core)
 set_target_properties(g9-lora-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# GPU unit test + micro-benchmark for native IQ3/IQ2 kernels (G9_R4=0), Mmqk rem=1, and fused moe_iq
+add_executable(g9-iq-test EXCLUDE_FROM_ALL tools/g9-iq-test.hip)
+target_link_libraries(g9-iq-test PRIVATE g9core)
+set_target_properties(g9-iq-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# GPU+CPU unit test + benchmark for clean-room SpillMoe (doorbell, HIP graphs, LFU promotion, PrefillSpan DMA)
+add_executable(g9-spill-test EXCLUDE_FROM_ALL tools/g9-spill-test.hip)
+target_link_libraries(g9-spill-test PRIVATE g9core)
+set_target_properties(g9-spill-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU-only converter: HuggingFace NemoChonk DFlash-2 safetensors -> compact Ruby GGUF (Q4_K / Q8_0)
+add_executable(g9-dflash-quant EXCLUDE_FROM_ALL tools/g9-dflash-quant.cpp)
+target_link_libraries(g9-dflash-quant PRIVATE ggml-base ggml OpenMP::OpenMP_CXX)
+target_include_directories(g9-dflash-quant PRIVATE ${LCPP}/ggml/include ${LCPP}/vendor)
+set_target_properties(g9-dflash-quant PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON)
 option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)

@@ -7,7 +7,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, FLINT, GLIMMER };
+enum class Arch { QWEN35, INKLING, FLINT, GLIMMER, NEMOCHONK };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -129,12 +129,49 @@ struct GlimmerConfig {
     int n_swa_layers() const { return n_layer - n_global(); }
 };
 
+// NemoChonk-Nano-95B-A7B (arch "nemochonk", llama.cpp src/models/nemochonk.cpp):
+//   - 3-stream hyper-connections (hc_mult = 3): read/write/mix per sublayer + hc_moe_read shortcut before attn write
+//   - Hybrid 32 Gated DeltaProduct (GDP, Householder rank 3, 24 heads, dk=128, dv=64, conv=4) + 8 NoPE sparse MQA (16Q/1KV x 256)
+//   - Lightning Indexer (4 heads x 128, top_k=2048) on MQA layers
+//   - Latent MoE (512 experts, top-10, sigmoid + bias, latent=768, ReLU(clamp=16)^2) + ungated shared expert (4096)
+struct NemoChonkConfig {
+    int n_layer = 0, n_embd = 0, n_vocab = 0, n_ctx_train = 0;
+    int hc_mult = 3;
+    float rms_eps = 1e-5f, ln_eps = 1e-6f;
+    int n_head = 0, head_dim = 0;
+    float attn_scale = 0.0f;
+    std::vector<int> n_head_kv;     // 0 for recurrent GDP, 1 for MQA
+    std::vector<bool> is_recr;
+    int idx_heads = 0, idx_dim = 0, idx_topk = 0;
+    int ssm_conv = 4, ssm_heads = 0, ssm_d_k = 128, ssm_d_v = 64, ssm_inner = 0, ssm_householder = 3;
+    float ssm_decay_min = 0.0f;
+    std::vector<int> n_ff;          // dense FFN width (0 on MoE / attn-only blocks)
+    std::vector<int> n_ff_exp;      // MoE expert width (0 on dense / attn-only blocks)
+    int n_expert = 0, n_expert_used = 0, n_expert_shared = 1, moe_latent = 0;
+    float expert_weights_scale = 1.0f;
+    bool expert_weights_norm = true;
+    int expert_gating_func = 2;     // 2 = sigmoid
+    bool router_bias_on_logits = false;
+    float relu_clamp = 16.0f;
+
+    int conv_dim() const { return ssm_heads * (ssm_d_k + ssm_householder * (ssm_d_k + ssm_d_v)); }
+    int n_attn_layers() const { int n = 0; for (bool r : is_recr) n += !r; return n; }
+    int n_recr_layers() const { return n_layer - n_attn_layers(); }
+    int n_moe_layers() const { int n = 0; for (int f : n_ff_exp) n += (f > 0); return n; }
+    size_t gdp_state_bytes() const {
+        const size_t ssm  = (size_t) ssm_heads * ssm_d_v * ssm_d_k * 4;
+        const size_t conv = (size_t) (ssm_conv - 1) * conv_dim() * 4;
+        return (size_t) n_recr_layers() * (ssm + conv);
+    }
+};
+
 struct ModelConfig {
     Arch arch;
     QwenConfig qwen;
     InklingConfig ink;
     FlintConfig flint;
     GlimmerConfig glim;
+    NemoChonkConfig nemo;
     std::string summary() const;
 };
 

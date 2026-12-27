@@ -39,17 +39,21 @@ static int block_of(const std::string & n) {   // blk.<i>. -> i, else -1
 static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
+    if (mc.arch == Arch::NEMOCHONK) return t.n_dims >= 2 && t.name != "token_embd.weight";
     return inkling_is_mat(t);
 }
 
 static void layouts(const GGUFFile & f, const ModelConfig & mc) {
-    const bool qwen = mc.arch == Arch::QWEN35 || mc.arch == Arch::GLIMMER;   // Glimmer: dense, one visit a block
+    const bool qwen = mc.arch == Arch::QWEN35 || mc.arch == Arch::GLIMMER || mc.arch == Arch::NEMOCHONK;
     std::map<int, int> visits;   // block -> evaluations a token
     if (!qwen) for (int b : mc.ink.eval_block()) visits[b]++;
     const bool tied = f.find("output.weight") == nullptr;
-    const int used = qwen ? (mc.qwen.moe ? mc.qwen.n_expert_used : 1) : mc.ink.n_expert_used;
-    printf("# arch %s tied %d n_expert_used %d\n", mc.arch == Arch::GLIMMER ? "muse-glimmer" : qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35") : "inkling",
-           tied ? 1 : 0, used);
+    const int used = mc.arch == Arch::NEMOCHONK ? mc.nemo.n_expert_used :
+                     qwen ? (mc.qwen.moe ? mc.qwen.n_expert_used : 1) : mc.ink.n_expert_used;
+    const char * aname = mc.arch == Arch::NEMOCHONK ? "nemochonk" :
+                         mc.arch == Arch::GLIMMER ? "muse-glimmer" :
+                         qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35") : "inkling";
+    printf("# arch %s tied %d n_expert_used %d\n", aname, tied ? 1 : 0, used);
     std::map<std::string, V4Layout> L;
     std::vector<const TensorInfo *> mats;
     for (auto & t : f.tensors()) {

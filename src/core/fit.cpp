@@ -62,13 +62,22 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, in
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
+    const int spill_pct = (c.moe && !c.gate_up_merged && getenv("G9_SPILL_PCT")) ? std::max(0, std::min(100, atoi(getenv("G9_SPILL_PCT")))) : 0;
     for (auto & t : f.tensors()) {
         if (t.name == "token_embd.weight" && !tied) continue;
         if (t.name == "per_layer_token_embd.weight") continue;   // host mmap
         const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
         if ((!load_mtp || !mtp_path.empty()) && il >= c.n_layer) continue;   // --mtp-file replaces a built-in head
         if (il >= 0 && il < c.n_layer ? (il < lo || il >= hi) : !head) continue;
-        p.weights += mat_bytes(t);
+        size_t mb = mat_bytes(t);
+        if (spill_pct > 0 && il >= 0 && il < c.n_layer &&
+            (t.name.find("ffn_gate_exps.weight") != std::string::npos ||
+             t.name.find("ffn_up_exps.weight") != std::string::npos ||
+             t.name.find("ffn_down_exps.weight") != std::string::npos)) {
+            const int n_hbm = (int) ((int64_t) c.n_expert * (100 - spill_pct) / 100);
+            mb = (size_t) ((double) mb * (double) n_hbm / (double) std::max(1, c.n_expert));
+        }
+        p.weights += mb;
     }
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
     int n_attn = 0, n_recr = 0;

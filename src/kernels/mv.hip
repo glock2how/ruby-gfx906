@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "vecdotq.cuh"
 #include "mv.h"
+#include "mmq_iq.h"
 #include "ids2_static.h"
 #include "ink_group_options.h"
 #include "device.h"
@@ -839,28 +840,36 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
 int mv_mmq_cols(const DevMat & W) {
     static const int env = getenv("G9_MMQ_NC") ? atoi(getenv("G9_MMQ_NC")) : 16;   // measured: 16 > 8 > 32 > 64 (Inkling UD prefill)
     const V4Layout & L = W.L;
-    if (L.row || !W.quant() || L.rem != 0 || g_generic) return 0;
+    if (L.row || !W.quant() || g_generic) return 0;
     static const bool iq4 = !getenv("G9_MMQ_IQ4") || atoi(getenv("G9_MMQ_IQ4")) != 0;   // 0: IQ4_XS experts on the items matvec
     static const bool iq3 = !getenv("G9_MMQ_IQ3") || atoi(getenv("G9_MMQ_IQ3")) != 0;   // 0: IQ3_XXS / IQ3_S experts on the items matvec
+    static const bool iq2 = !getenv("G9_MMQ_IQ2") || atoi(getenv("G9_MMQ_IQ2")) != 0;   // 0: IQ2_XXS / IQ2_XS / IQ2_S experts on the items matvec
     static const bool k32 = !getenv("G9_MMQ_K32") || atoi(getenv("G9_MMQ_K32")) != 0;   // 0: Q3_K / Q2_K experts on the items matvec
     const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K || (iq4 && L.type == GGML_TYPE_IQ4_XS) ||
                     (k32 && (L.type == GGML_TYPE_Q3_K || L.type == GGML_TYPE_Q2_K)) ||
-                    (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S));
-    if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0 && !(kq && g_mmq_k)) return 0;
+                    (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S)) ||
+                    (iq2 && (L.type == GGML_TYPE_IQ2_XXS || L.type == GGML_TYPE_IQ2_XS || L.type == GGML_TYPE_IQ2_S));
+    const bool dense_mmq = L.type == GGML_TYPE_NVFP4 || L.type == GGML_TYPE_Q8_0;
+    if (!dense_mmq && !(kq && g_mmq_k)) return 0;
+    const bool iq23_t = L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S ||
+                        L.type == GGML_TYPE_IQ2_XXS || L.type == GGML_TYPE_IQ2_XS || L.type == GGML_TYPE_IQ2_S;
+    if (L.rem != 0 && !iq23_t) return 0;   // k_mmqk_items REM=true is enabled for IQ3/IQ2 (e.g. NemoChonk K=768)
     if (tune_get(TUNE_MMQ_ON, L.type, L.N, L.K) == 0) return 0;
     const int tv = tune_get(TUNE_MMQ_NC, L.type, L.N, L.K);
     int nc = (tv == 8 || tv == 16 || tv == 32 || tv == 64) ? tv : (env == 8 || env == 32 || env == 64 ? env : 16);
-    if ((L.type == GGML_TYPE_Q2_K || L.type == GGML_TYPE_Q3_K) && (nc == 8 || nc == 64)) nc = nc == 64 ? 32 : 16;
+    if ((L.type == GGML_TYPE_Q2_K || L.type == GGML_TYPE_Q3_K || iq23_t) && (nc == 8 || nc == 64)) nc = nc == 64 ? 32 : 16;
+    if (L.rem != 0 && iq23_t) nc = 16;
     return nc;
 }
 
 template <ggml_type T, bool R11 = false>
-static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os,
+        hipStream_t s, const int * slot_table = nullptr) {
     const V4Layout & L = W.L;
     static const int kq_env = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
     const int tk = tune_get(TUNE_MMQ_K, L.type, L.N, L.K);
     if constexpr (!R11 && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K))
-    if ((tk >= 0 ? tk : kq_env) == 1) {   // k_mmq_kq: 128-row tiles, 256 threads
+    if (!slot_table && L.rem == 0 && (tk >= 0 ? tk : kq_env) == 1) {   // k_mmq_kq: 128-row tiles, 256 threads
         for (int i0 = 0; i0 < n; i0 += 65535) {
             const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
 #define G9_KA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.n_rg, (int) L.nsb_full, L.rg_bytes
@@ -874,45 +883,48 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
     }
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
-#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+#define G9_MA  W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+#define G9_MAK W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, slot_table
         // G9_MMQK_TB (K-quants + IQ4_XS, NC 8 / 16, plus streamed IQ4_XS NC 32): the activation words of TB tokens loaded behind one wait (default 4; 1: one
         // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
         static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
         static const bool iq4_str = !getenv("G9_IQ4_STREAM") || atoi(getenv("G9_IQ4_STREAM")) != 0;
         if constexpr (T == GGML_TYPE_IQ4_XS && !R11) {
-            if (iq4_str && (nc == 16 || nc == 32) && (tb == 2 || tb == 4)) {
-                if (tb == 4 && nc == 16)      k_mmqk_iq4xs<16, 4><<<grid, 64, 0, s>>>(G9_MA);
-                else if (tb == 2 && nc == 16) k_mmqk_iq4xs<16, 2><<<grid, 64, 0, s>>>(G9_MA);
-                else                          k_mmqk_iq4xs<32, 2><<<grid, 64, 0, s>>>(G9_MA);
+            if (iq4_str && L.rem == 0 && (nc == 16 || nc == 32) && (tb == 2 || tb == 4)) {
+                if (tb == 4 && nc == 16)      k_mmqk_iq4xs<16, 4><<<grid, 64, 0, s>>>(G9_MA, slot_table);
+                else if (tb == 2 && nc == 16) k_mmqk_iq4xs<16, 2><<<grid, 64, 0, s>>>(G9_MA, slot_table);
+                else                          k_mmqk_iq4xs<32, 2><<<grid, 64, 0, s>>>(G9_MA, slot_table);
                 continue;
             }
         }
         if constexpr (T == GGML_TYPE_Q2_K || T == GGML_TYPE_Q3_K) {
-            if (tb == 4 && nc == 16)      k_mmqk_items<T, 16, 4, false><<<grid, 64, 0, s>>>(G9_MA);
-            else if (nc == 32)            k_mmqk_items<T, 32, 1, false><<<grid, 64, 0, s>>>(G9_MA);
-            else                          k_mmqk_items<T, 16, 1, false><<<grid, 64, 0, s>>>(G9_MA);
+            if (tb == 4 && nc == 16)      k_mmqk_items<T, 16, 4, false><<<grid, 64, 0, s>>>(G9_MAK);
+            else if (nc == 32)            k_mmqk_items<T, 32, 1, false><<<grid, 64, 0, s>>>(G9_MAK);
+            else                          k_mmqk_items<T, 16, 1, false><<<grid, 64, 0, s>>>(G9_MAK);
             continue;
         }
         constexpr bool kq3 = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K;
         constexpr bool kq_tb = kq3 || T == GGML_TYPE_IQ4_XS;
-        if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq_tb && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq_tb ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 8) k_mmqk_items<T, 8, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else k_mmqk_items<T, 32, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        if (kq3 && tb == 2 && nc == 8)        k_mmqk_items<T, 8,  kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+        else if (kq3 && tb == 4 && nc == 8)   k_mmqk_items<T, 8,  kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+        else if (kq3 && tb == 2 && nc == 16)  k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+        else if (kq_tb && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq_tb ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+        else if (nc == 8)  k_mmqk_items<T, 8,  1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+        else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+        else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+        else               k_mmqk_items<T, 32, 1, R11><<<grid, 64, 0, s>>>(G9_MAK);
+#undef G9_MAK
 #undef G9_MA
     }
 }
 
 template <ggml_type T>
-static void launch_mmq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+static void launch_mmq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os,
+        hipStream_t s, const int * slot_table = nullptr) {
     const V4Layout & L = W.L;
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
-#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, slot_table
         if (nc == 8) k_mmq_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 16) k_mmq_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 64) k_mmq_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);
@@ -921,32 +933,39 @@ static void launch_mmq(const DevMat & W, int nc, const int2 * it, int n, const b
     }
 }
 
-bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+bool mv_mmq_items_slots(const DevMat & W, const int * slot_table, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     const int nc = mv_mmq_cols(W);
     if (!nc || n < 1) return false;
     const int2 * it = (const int2 *) items;
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (W.L.r11) {
         switch (W.L.type) {
-            case GGML_TYPE_Q4_K: launch_mmqk<GGML_TYPE_Q4_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
-            case GGML_TYPE_Q5_K: launch_mmqk<GGML_TYPE_Q5_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
-            case GGML_TYPE_Q6_K: launch_mmqk<GGML_TYPE_Q6_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
+            case GGML_TYPE_Q4_K: launch_mmqk<GGML_TYPE_Q4_K, true>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+            case GGML_TYPE_Q5_K: launch_mmqk<GGML_TYPE_Q5_K, true>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+            case GGML_TYPE_Q6_K: launch_mmqk<GGML_TYPE_Q6_K, true>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
             default: return false;
         }
     }
     switch (W.L.type) {
-        case GGML_TYPE_NVFP4: launch_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q8_0:  launch_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q2_K:  launch_mmqk<GGML_TYPE_Q2_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q3_K:  launch_mmqk<GGML_TYPE_Q3_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q4_K:  launch_mmqk<GGML_TYPE_Q4_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q5_K:  launch_mmqk<GGML_TYPE_Q5_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q6_K:  launch_mmqk<GGML_TYPE_Q6_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_IQ4_XS: launch_mmqk<GGML_TYPE_IQ4_XS>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_IQ3_XXS: launch_mmqk<GGML_TYPE_IQ3_XXS>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_IQ3_S: launch_mmqk<GGML_TYPE_IQ3_S>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_NVFP4:   launch_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_Q8_0:    launch_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_Q2_K:    launch_mmqk<GGML_TYPE_Q2_K>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_Q3_K:    launch_mmqk<GGML_TYPE_Q3_K>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_Q4_K:    launch_mmqk<GGML_TYPE_Q4_K>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_Q5_K:    launch_mmqk<GGML_TYPE_Q5_K>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_Q6_K:    launch_mmqk<GGML_TYPE_Q6_K>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_IQ4_XS:  launch_mmqk<GGML_TYPE_IQ4_XS>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:   return launch_mmq_iq(W, nc, items, n, y, ys, out, os, s, slot_table);
         default: return false;
     }
+}
+
+bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    return mv_mmq_items_slots(W, nullptr, items, n, y, ys, out, os, s);
 }
 
 static int ids_waves(const V4Layout & L);
@@ -1028,7 +1047,7 @@ static __device__ __forceinline__ void ink_columns(const uint8_t * mat, size_t g
     const int S=blockDim.x/64, lane=threadIdx.x%64;
     const int wave=__builtin_amdgcn_readfirstlane(threadIdx.x/64);
     extern __shared__ float red[];
-    __shared__ uint32_t lds[Fast<T>::lds_words > 0 ? Fast<T>::lds_words : 1];
+    __shared__ alignas(8) uint32_t lds[Fast<T>::lds_words > 0 ? Fast<T>::lds_words : 1];
     Fast<T>::init(lds);
     __syncthreads();
     const uint8_t * base=mat+size_t(blockIdx.x)*group;

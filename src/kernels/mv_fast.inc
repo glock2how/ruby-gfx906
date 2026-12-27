@@ -22,10 +22,13 @@ static __device__ __forceinline__ uint32_t rd8_(const uint32_t * w, int B) { ret
 
 static __device__ __forceinline__ float h2f_bits(uint32_t h) { __half_raw r; r.x = (uint16_t) h; return __half2float(__half(r)); }
 
-// 4 sign bits -> bytes of 0/1 (t) and 0x00/0xFF (m); (g ^ m) + t negates the bytes whose bit is set (no byte is 0)
-static __device__ __forceinline__ uint32_t sgn_t(uint32_t nib) { return __umul24(nib, 0x00204081u) & 0x01010101u; }
-static __device__ __forceinline__ uint32_t sgn_m(uint32_t t) { return __builtin_amdgcn_perm(0u, 0u, t | 0x0C0C0C0Cu); }
-static __device__ __forceinline__ int apply_sgn(uint32_t g, uint32_t nib) { const uint32_t t = sgn_t(nib); return (int) ((g ^ sgn_m(t)) + t); }
+// 4 sign bits -> negate the bytes whose bit is set. All 5 IQ2/IQ3 codebook grids contain strictly nonzero
+// positive bytes (1..62), so 0x01010100u - v negates all 4 bytes in 1 VALU op (each nonzero byte borrows 1
+// from the next). v_perm_b32 selects negated vs positive bytes in 4 VALU ops total (vs 6 in XOR+add).
+static __device__ __forceinline__ int apply_sgn(uint32_t v, uint32_t nib) {
+    const uint32_t sel = (__umul24(nib, 0x00810204u) & 0x04040404u) | 0x03020100u;
+    return (int) __builtin_amdgcn_perm(0x01010100u - v, v, sel);
+}
 // vecdotq unpack_ksigns: 7 stored bits + parity as the 8th
 static __device__ __forceinline__ uint32_t ksigns8(uint32_t s7) { return s7 | ((__builtin_popcount(s7) & 1u) << 7); }
 
@@ -57,6 +60,7 @@ template <> struct Fast<GGML_TYPE_IQ3_XXS> {
             const int ls = aux >> 28;
             sumi = (ls * sumi + sumi / 2) / 2;
             s += dw * YD(ib) * sumi;
+            __builtin_amdgcn_sched_barrier(0);
         }
         return s;
     }
@@ -81,12 +85,12 @@ template <> struct Fast<GGML_TYPE_IQ3_S> {
                 const uint32_t qq = l < 2 ? qa : qb;
                 const uint32_t i1 = ((qq >> (16 * (l & 1))) & 0xFF) | ((qh << (8 - 2 * l)) & 0x100);
                 const uint32_t i2 = ((qq >> (16 * (l & 1) + 8)) & 0xFF) | ((qh << (7 - 2 * l)) & 0x100);
-                const uint32_t sp = (sg >> (8 * l)) & 0xFF;
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i1], sp & 15), YQ(ib, 2 * l), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i2], sp >> 4), YQ(ib, 2 * l + 1), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i1], __builtin_amdgcn_ubfe(sg, 8 * l, 4)), YQ(ib, 2 * l), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i2], __builtin_amdgcn_ubfe(sg, 8 * l + 4, 4)), YQ(ib, 2 * l + 1), sumi, false);
             }
             sumi *= 1 + 2 * ((rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F);
             s += dw * YD(ib) * sumi;
+            __builtin_amdgcn_sched_barrier(0);
         }
         return s;
     }
@@ -96,9 +100,10 @@ template <> struct Fast<GGML_TYPE_IQ3_S> {
 template <> struct Fast<GGML_TYPE_IQ2_S> {
     static constexpr bool ok = true;
     static constexpr int lds_words = 2048;
-    static __device__ void init(uint32_t * lds) { const uint32_t * g = (const uint32_t *) iq2s_grid; for (int i = threadIdx.x; i < 2048; i += blockDim.x) lds[i] = g[i]; }
+    static __device__ void init(uint32_t * lds) { const uint2 * g = (const uint2 *) iq2s_grid; uint2 * d = (uint2 *) lds; for (int i = threadIdx.x; i < 1024; i += blockDim.x) d[i] = g[i]; }
     template <int BO> static __device__ __forceinline__ float block(const uint32_t * w, const CAS int * yq, const uint32_t * lds) {
         const float dw = h2f_bits(rd16(BO));
+        const uint2 * g2 = (const uint2 *) lds;
         float s = 0.0f;
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
@@ -108,14 +113,15 @@ template <> struct Fast<GGML_TYPE_IQ2_S> {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t gi = ((qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
-                const uint32_t sp = (sg >> (8 * l)) & 0xFF;
+                const uint2 gv = g2[gi];
                 int & acc = l < 2 ? s0 : s1;
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi], sp & 15), YQ(ib, 2 * l), acc, false);
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi + 1], sp >> 4), YQ(ib, 2 * l + 1), acc, false);
+                acc = __builtin_amdgcn_sdot4(apply_sgn(gv.x, __builtin_amdgcn_ubfe(sg, 8 * l, 4)), YQ(ib, 2 * l), acc, false);
+                acc = __builtin_amdgcn_sdot4(apply_sgn(gv.y, __builtin_amdgcn_ubfe(sg, 8 * l + 4, 4)), YQ(ib, 2 * l + 1), acc, false);
             }
             const int ls0 = sc & 0x0F, ls1 = sc >> 4;
             const int sumi = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
             s += dw * YD(ib) * sumi;
+            __builtin_amdgcn_sched_barrier(0);
         }
         return s;
     }
@@ -125,9 +131,10 @@ template <> struct Fast<GGML_TYPE_IQ2_S> {
 template <> struct Fast<GGML_TYPE_IQ2_XXS> {
     static constexpr bool ok = true;
     static constexpr int lds_words = 512;
-    static __device__ void init(uint32_t * lds) { const uint32_t * g = (const uint32_t *) iq2xxs_grid; for (int i = threadIdx.x; i < 512; i += blockDim.x) lds[i] = g[i]; }
+    static __device__ void init(uint32_t * lds) { const uint2 * g = (const uint2 *) iq2xxs_grid; uint2 * d = (uint2 *) lds; for (int i = threadIdx.x; i < 256; i += blockDim.x) d[i] = g[i]; }
     template <int BO> static __device__ __forceinline__ float block(const uint32_t * w, const CAS int * yq, const uint32_t * lds) {
         const float dw = h2f_bits(rd16(BO));
+        const uint2 * g2 = (const uint2 *) lds;
         float s = 0.0f;
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
@@ -136,13 +143,15 @@ template <> struct Fast<GGML_TYPE_IQ2_XXS> {
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const uint32_t gi = (q2 >> (8 * k)) & 0xFF;
+                const uint2 gv = g2[gi];
                 const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * k, 7));
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi], s8 & 15), YQ(ib, 2 * k), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi + 1], s8 >> 4), YQ(ib, 2 * k + 1), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(apply_sgn(gv.x, s8 & 15), YQ(ib, 2 * k), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(apply_sgn(gv.y, s8 >> 4), YQ(ib, 2 * k + 1), sumi, false);
             }
             const int ls = aux >> 27 | 1;
             sumi = sumi * ls / 8;
             s += dw * YD(ib) * sumi;
+            __builtin_amdgcn_sched_barrier(0);
         }
         return s;
     }
@@ -152,9 +161,10 @@ template <> struct Fast<GGML_TYPE_IQ2_XXS> {
 template <> struct Fast<GGML_TYPE_IQ2_XS> {
     static constexpr bool ok = true;
     static constexpr int lds_words = 1024;
-    static __device__ void init(uint32_t * lds) { const uint32_t * g = (const uint32_t *) iq2xs_grid; for (int i = threadIdx.x; i < 1024; i += blockDim.x) lds[i] = g[i]; }
+    static __device__ void init(uint32_t * lds) { const uint2 * g = (const uint2 *) iq2xs_grid; uint2 * d = (uint2 *) lds; for (int i = threadIdx.x; i < 512; i += blockDim.x) d[i] = g[i]; }
     template <int BO> static __device__ __forceinline__ float block(const uint32_t * w, const CAS int * yq, const uint32_t * lds) {
         const float dw = h2f_bits(rd16(BO));
+        const uint2 * g2 = (const uint2 *) lds;
         float s = 0.0f;
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
@@ -164,15 +174,16 @@ template <> struct Fast<GGML_TYPE_IQ2_XS> {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t q = ((l < 2 ? qa : qb) >> (16 * (l & 1))) & 0xFFFF;
-                const uint32_t gi = q & 0x1FF;
+                const uint2 gv = g2[q & 0x1FF];
                 const uint32_t s8 = ksigns8(q >> 9);
                 int & acc = l < 2 ? s0 : s1;
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi], s8 & 15), YQ(ib, 2 * l), acc, false);
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi + 1], s8 >> 4), YQ(ib, 2 * l + 1), acc, false);
+                acc = __builtin_amdgcn_sdot4(apply_sgn(gv.x, s8 & 15), YQ(ib, 2 * l), acc, false);
+                acc = __builtin_amdgcn_sdot4(apply_sgn(gv.y, s8 >> 4), YQ(ib, 2 * l + 1), acc, false);
             }
             const int ls0 = sc & 0x0F, ls1 = sc >> 4;
             const int sumi = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
             s += dw * YD(ib) * sumi;
+            __builtin_amdgcn_sched_barrier(0);
         }
         return s;
     }
@@ -351,9 +362,8 @@ template <> struct FastN<GGML_TYPE_IQ3_S> {
                 const uint32_t qq = l < 2 ? qa : qb;
                 const uint32_t i1 = ((qq >> (16 * (l & 1))) & 0xFF) | ((qh << (8 - 2 * l)) & 0x100);
                 const uint32_t i2 = ((qq >> (16 * (l & 1) + 8)) & 0xFF) | ((qh << (7 - 2 * l)) & 0x100);
-                const uint32_t sp = (sg >> (8 * l)) & 0xFF;
-                g[2 * l] = apply_sgn(lds[i1], sp & 15);
-                g[2 * l + 1] = apply_sgn(lds[i2], sp >> 4);
+                g[2 * l] = apply_sgn(lds[i1], __builtin_amdgcn_ubfe(sg, 8 * l, 4));
+                g[2 * l + 1] = apply_sgn(lds[i2], __builtin_amdgcn_ubfe(sg, 8 * l + 4, 4));
             }
             const int sc = 1 + 2 * ((rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F);
 #pragma unroll
@@ -390,6 +400,7 @@ template <> struct FastN<GGML_TYPE_IQ2_S> {
     static constexpr bool ok = true;
     template <int BO, int NT, bool SB, class YP> static __device__ __forceinline__ void run(const uint32_t * w, YP yq, int64_t ys, const uint32_t * lds, float (&acc)[NT]) {
         const float dw = h2f_bits(rd16(BO));
+        const uint2 * g2 = (const uint2 *) lds;
         float s[NT];
 #pragma unroll
         for (int t = 0; t < NT; ++t) s[t] = 0.0f;
@@ -397,26 +408,39 @@ template <> struct FastN<GGML_TYPE_IQ2_S> {
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t qs = rd32(BO + 2 + 4 * ib), sg = rd32(BO + 34 + 4 * ib);
             const uint32_t qh = rd8(BO + 66 + ib), sc = rd8(BO + 74 + ib);
-            int g[8];
+            const int ls0 = sc & 0x0F, ls1 = sc >> 4;
+            int g0[4], s0[NT];
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
+            for (int l = 0; l < 2; ++l) {
                 const uint32_t gi = ((qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
-                const uint32_t sp = (sg >> (8 * l)) & 0xFF;
-                if constexpr (NT == 4) {
-                    // Nonzero IQ2 grid bytes each borrow. Cancel the incoming
-                    // borrow in bytes 1..3 and select signed bytes with v_perm.
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const uint32_t v = lds[2 * gi + h];
-                        const uint32_t sel = (__umul24((sp >> (4*h)) & 15u, 0x00810204u) & 0x04040404u) | 0x03020100u;
-                        g[2 * l + h] = (int) __builtin_amdgcn_perm(0x01010100u - v, v, sel);
-                    }
-                } else {
-                    g[2 * l] = apply_sgn(lds[2 * gi], sp & 15);
-                    g[2 * l + 1] = apply_sgn(lds[2 * gi + 1], sp >> 4);
-                }
+                const uint2 gv = g2[gi];
+                g0[2 * l]     = apply_sgn(gv.x, __builtin_amdgcn_ubfe(sg, 8 * l, 4));
+                g0[2 * l + 1] = apply_sgn(gv.y, __builtin_amdgcn_ubfe(sg, 8 * l + 4, 4));
             }
-            fastn_iq2h<NT>(g, sc, dw, yq, ys, ib, s);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                int v0 = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v0 = __builtin_amdgcn_sdot4(g0[i], YQT(t, ib, i), v0, false);
+                s0[t] = v0;
+            }
+            if constexpr (SB) __builtin_amdgcn_sched_barrier(0);
+            int g1[4];
+#pragma unroll
+            for (int l = 2; l < 4; ++l) {
+                const uint32_t gi = ((qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
+                const uint2 gv = g2[gi];
+                g1[2 * (l - 2)]     = apply_sgn(gv.x, __builtin_amdgcn_ubfe(sg, 8 * l, 4));
+                g1[2 * (l - 2) + 1] = apply_sgn(gv.y, __builtin_amdgcn_ubfe(sg, 8 * l + 4, 4));
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                int v1 = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v1 = __builtin_amdgcn_sdot4(g1[i], YQT(t, ib, i + 4), v1, false);
+                const int sumi = (s0[t] * ls0 + v1 * ls1 + (s0[t] + v1) / 2) / 4;
+                s[t] += dw * YDT(t, ib) * sumi;
+            }
             if constexpr (SB) __builtin_amdgcn_sched_barrier(0);
         }
 #pragma unroll
@@ -428,6 +452,7 @@ template <> struct FastN<GGML_TYPE_IQ2_XS> {
     static constexpr bool ok = true;
     template <int BO, int NT, bool SB, class YP> static __device__ __forceinline__ void run(const uint32_t * w, YP yq, int64_t ys, const uint32_t * lds, float (&acc)[NT]) {
         const float dw = h2f_bits(rd16(BO));
+        const uint2 * g2 = (const uint2 *) lds;
         float s[NT];
 #pragma unroll
         for (int t = 0; t < NT; ++t) s[t] = 0.0f;
@@ -435,16 +460,41 @@ template <> struct FastN<GGML_TYPE_IQ2_XS> {
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t qa = rd32(BO + 2 + 8 * ib), qb = rd32(BO + 2 + 8 * ib + 4);
             const uint32_t sc = rd8(BO + 66 + ib);
-            int g[8];
+            const int ls0 = sc & 0x0F, ls1 = sc >> 4;
+            int g0[4], s0[NT];
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t q = ((l < 2 ? qa : qb) >> (16 * (l & 1))) & 0xFFFF;
-                const uint32_t gi = q & 0x1FF;
+            for (int l = 0; l < 2; ++l) {
+                const uint32_t q = (qa >> (16 * l)) & 0xFFFF;
+                const uint2 gv = g2[q & 0x1FF];
                 const uint32_t s8 = ksigns8(q >> 9);
-                g[2 * l] = apply_sgn(lds[2 * gi], s8 & 15);
-                g[2 * l + 1] = apply_sgn(lds[2 * gi + 1], s8 >> 4);
+                g0[2 * l]     = apply_sgn(gv.x, s8 & 15);
+                g0[2 * l + 1] = apply_sgn(gv.y, s8 >> 4);
             }
-            fastn_iq2h<NT>(g, sc, dw, yq, ys, ib, s);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                int v0 = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v0 = __builtin_amdgcn_sdot4(g0[i], YQT(t, ib, i), v0, false);
+                s0[t] = v0;
+            }
+            if constexpr (SB) __builtin_amdgcn_sched_barrier(0);
+            int g1[4];
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const uint32_t q = (qb >> (16 * l)) & 0xFFFF;
+                const uint2 gv = g2[q & 0x1FF];
+                const uint32_t s8 = ksigns8(q >> 9);
+                g1[2 * l]     = apply_sgn(gv.x, s8 & 15);
+                g1[2 * l + 1] = apply_sgn(gv.y, s8 >> 4);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                int v1 = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v1 = __builtin_amdgcn_sdot4(g1[i], YQT(t, ib, i + 4), v1, false);
+                const int sumi = (s0[t] * ls0 + v1 * ls1 + (s0[t] + v1) / 2) / 4;
+                s[t] += dw * YDT(t, ib) * sumi;
+            }
             if constexpr (SB) __builtin_amdgcn_sched_barrier(0);
         }
 #pragma unroll
@@ -456,6 +506,7 @@ template <> struct FastN<GGML_TYPE_IQ2_XXS> {
     static constexpr bool ok = true;
     template <int BO, int NT, bool SB, class YP> static __device__ __forceinline__ void run(const uint32_t * w, YP yq, int64_t ys, const uint32_t * lds, float (&acc)[NT]) {
         const float dw = h2f_bits(rd16(BO));
+        const uint2 * g2 = (const uint2 *) lds;
         float s[NT];
 #pragma unroll
         for (int t = 0; t < NT; ++t) s[t] = 0.0f;
@@ -465,10 +516,10 @@ template <> struct FastN<GGML_TYPE_IQ2_XXS> {
             int g[8];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint32_t gi = (q2 >> (8 * k)) & 0xFF;
+                const uint2 gv = g2[(q2 >> (8 * k)) & 0xFF];
                 const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * k, 7));
-                g[2 * k] = apply_sgn(lds[2 * gi], s8 & 15);
-                g[2 * k + 1] = apply_sgn(lds[2 * gi + 1], s8 >> 4);
+                g[2 * k] = apply_sgn(gv.x, s8 & 15);
+                g[2 * k + 1] = apply_sgn(gv.y, s8 >> 4);
             }
             const int ls = aux >> 27 | 1;
 #pragma unroll
@@ -561,6 +612,8 @@ static __device__ __forceinline__ void fast_blocks(const uint8_t * sb, int lane,
         uint32_t wv[W];
         load_words<W, B * BS / 4, ((B + 1) * BS + 3) / 4>(sb, lane, wv);
         fast_blk<T, NT, V, B * BS>(wv, y0 + (yoff + B * BPQ) * 9, ystride, lds, acc);
+        if constexpr (G > 1 && (T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ3_S || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_IQ2_S))
+            __builtin_amdgcn_sched_barrier(0);
         fast_blocks<T, NT, V, B + 1, G, BS, BPQ, W>(sb, lane, y0, ystride, yoff, acc, lds);
     }
 }
@@ -607,6 +660,22 @@ static __device__ __forceinline__ void fast_blocks_tail(const uint32_t * wv, con
     }
 }
 
+template <ggml_type T, int B, int G, int BS, int BPQ, int W>
+static __device__ __forceinline__ void fast_blocks_tail1(const uint8_t * sb, int lane, const CAS int * yb, float & acc, const uint32_t * lds, int rem, int W_tail) {
+    if constexpr (B < G - 1) {
+        if (B < rem) {
+            uint32_t wv[W];
+            constexpr int LO = B * BS / 4, HI = ((B + 1) * BS + 3) / 4;
+#pragma unroll
+            for (int w = LO; w < HI; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + (size_t) w * 256))[lane] : 0u;
+            acc += Fast<T>::template block<B * BS>(wv, yb + B * BPQ * 9, lds);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        fast_blocks_tail1<T, B + 1, G, BS, BPQ, W>(sb, lane, yb, acc, lds, rem, W_tail);
+    }
+}
+
+#ifndef G9_FAST_HELPERS_ONLY
 // NT > 1 (MTP verify, chunked prefill): fewer waves a SIMD, more registers (at 4 waves / 64 VGPRs the 2..8-column
 // kernels spilled 300-1000 registers to scratch: 2-4x the one-column time)
 #ifndef G9_FASTN_WPE
@@ -630,7 +699,7 @@ static __device__ __forceinline__ void mv_fast_body(const uint8_t * __restrict__
         float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
     extern __shared__ float red[];
-    __shared__ uint32_t lds[Fast<T>::lds_words > 0 ? Fast<T>::lds_words : 1];
+    __shared__ alignas(8) uint32_t lds[Fast<T>::lds_words > 0 ? Fast<T>::lds_words : 1];
     Fast<T>::init(lds);
     __syncthreads();
     const int S = blockDim.x / 64;
@@ -655,20 +724,20 @@ static __device__ __forceinline__ void mv_fast_body(const uint8_t * __restrict__
             fast_sb<T, NT, V, 0, G, BS, BPQ, W>(wb, y0, ystride, (int64_t) j1 * G * BPQ, acc, lds);
             j = j2;
         }
-    } else
-        for (int j = wg; j < nsb_full; j += SG)
-            fast_blocks<T, NT, V, 0, G, BS, BPQ, W>(base + (size_t) j * W * 256, lane, y0, ystride, (int64_t) j * G * BPQ, acc, lds);
+    } else {
+#pragma clang loop unroll(disable)
+        for (int j = wg; j < nsb_full; j += SG) {
+            const int ju = __builtin_amdgcn_readfirstlane(j);
+            fast_blocks<T, NT, V, 0, G, BS, BPQ, W>(base + (size_t) ju * W * 256, lane, y0, ystride, (int64_t) ju * G * BPQ, acc, lds);
+        }
+    }
     if (rem && wg == nsb_full % SG) {
         const int j = nsb_full;
         const uint8_t * sb = base + (size_t) j * W * 256;
         if constexpr (NT > 1) {
             fast_blocks_tailn<T, NT, V, 0, G, BS, BPQ, W>(sb, lane, y0, ystride, (int64_t) j * G * BPQ, acc, lds, rem, W_tail);
         } else {
-            uint32_t wv[W];
-#pragma unroll
-            for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
-#pragma unroll
-            for (int t = 0; t < NT; ++t) fast_blocks_tail<T, 0, G, BS, BPQ>(wv, y0 + (t * ystride + (int64_t) j * G * BPQ) * 9, acc[t], lds, rem);
+            fast_blocks_tail1<T, 0, G, BS, BPQ, W>(sb, lane, y0 + (int64_t) j * G * BPQ * 9, acc[0], lds, rem, W_tail);
         }
     }
 #pragma unroll
@@ -684,4 +753,5 @@ static __device__ __forceinline__ void mv_fast_body(const uint8_t * __restrict__
         }
     }
 }
+#endif // !G9_FAST_HELPERS_ONLY
 

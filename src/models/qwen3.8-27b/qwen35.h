@@ -18,6 +18,7 @@
 #include "ple_io.h"
 #include "model.h"
 #include "lora.h"
+#include "spill_moe.h"
 #include "ckpt.h"
 #include "verify_batch.h"
 
@@ -284,6 +285,7 @@ private:
     // SwiGLU on xn_ (nt rows) into out: the dense FFN (ffn_gate / up / down) or qwen35moe's shared expert (*_shexp)
     void ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out);
     void layer_moe(int il, int nt);                // qwen35moe FFN into t_: routed experts + the gated shared expert
+    void layer_moe_spill(int il, int nt);          // SpillMoe hybrid GPU/CPU path (G9_SPILL_PCT > 0)
     void layer_gdn_b(int il, const int * slots, int B);                     // decode_batch: per-slot GDN state
     void layer_attn_b(int il, const int * slots, int B);                    // decode_batch: per-slot KV cache
     std::vector<DevBuf> & st_kv(int s, bool v) { return s == slot_ ? (v ? kv_v_ : kv_k_) : (v ? park_[s].kv_v : park_[s].kv_k); }
@@ -313,6 +315,7 @@ private:
     Weights w_;
     std::shared_ptr<LoraSet> lora_;        // shared read-only GPU LoRA weights (with OVERLAP reader)
     std::unique_ptr<LoraScratch> lora_sc_; // per-instance LoRA scratch (on st_)
+    std::shared_ptr<SpillMoe> spill_;      // G9_SPILL_PCT > 0: clean-room hybrid GPU/CPU MoE offloader
     const TensorInfo * emb_ = nullptr;
     float * clef_dst_ = nullptr;
     int clef_left_ = 0;
