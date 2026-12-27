@@ -52,9 +52,27 @@ Companion Qwen4 optimization report: [docs/gfx906-optimization-report.md](gfx906
 
 ## 3. Architecture & Core Subsystems
 
-### 3.1. `SpillMoe` — Clean-Room Hybrid GPU/CPU MoE Engine (`src/core/spill_moe.{h,cpp}`, `src/kernels/spill_ring.hip`)
+### 3.1. `SpillMoe` — Clean-Room Hybrid GPU/CPU MoE Engine ([`spill_moe.h`](../src/core/spill_moe.h), [`spill_moe.cpp`](../src/core/spill_moe.cpp), [`spill_ring.hip`](../src/kernels/spill_ring.hip))
 
-When a 95B MoE model (`37.01 GB`) exceeds MI50's `32 GiB` HBM2, naive GTT/unified memory paging collapses throughput due to PCIe page faults and uncoalesced reads. `SpillMoe` cleanly splits experts per layer into **hot** (HBM2, compact `v4` layout, `G9_R4=0` = 0% expansion) and **cold** (regular pageable host RAM in raw GGUF row layout, **`0 B` GTT**, zero page faults):
+> **Concept & Attribution:** Architecturally inspired by the hybrid GPU/CPU MoE streaming paradigm demonstrated in [`sfumato-ai/seppia`](https://github.com/sfumato-ai/seppia), implemented **100% clean-room under MIT** for `gfx906` / ROCm HIP Graphs (zero code copied from `seppia`'s `BUSL-1.1` repository).
+
+#### What is `SpillMoe` and how does it differ from an Expert Cache (or GTT)?
+
+When a `37.01 GB` 95B MoE model does not fit into `32 GiB` HBM2, there are three ways to handle the overflow experts:
+
+| Approach | Where cold experts live & execute | PCIe traffic per decode step | GPU stall on miss | HIP Graph compatible? | Best suited for |
+|---|---|---|---|---|---|
+| **GTT / Unified Memory Paging** | Mapped host RAM, fetched on-demand by GPU page faults | Huge (uncoalesced cache-line fetches + TLB thrash) | Severe (`10–30 tok/s`) | Breaks latency determinism | Fallback only |
+| **Demand Expert Cache (LRU / async H2D cache)** | Host RAM; on cache miss, **weight matrices** (`~2.4 MB`/expert) are DMA-copied over PCIe into a VRAM cache slot (evicting an older expert), then **GPU executes** the expert | **Weight-sized** (`~2.4 MB` per cold miss × 28 layers = tens of MB/token; plus eviction/repack overhead) | GPU waits for H2D weight transfer + v4 repack on every miss; thrashing when working set > HBM2 | Hard (dynamic H2D + slot remap mid-layer breaks static graphs) | Large batches / prefill where weight reuse across many tokens amortizes H2D |
+| **`SpillMoe` (Hybrid GPU/CPU Split + Inter-Step LFU Promotion)** | **Decode:** cold experts stay in Host RAM and are **computed directly on CPU** (AVX2/AVX-VNNI) while GPU runs hot experts + shared expert in parallel.<br>**Prefill:** cold experts stream via triple-buffered PCIe Gen4 DMA into GPU `mmq_iq`. | **Activation-sized only on decode!** (`nt × 768 × 4 B` = **`~3–24 KB`** input/output via coherent mailbox — **~100–500× less PCIe traffic** than copying weights!) | **Near-zero:** CPU cold compute (`~0.21 ms/ring`) hides behind GPU hot experts + shared expert | **100% HIP-Graph safe** (fixed-address `slot_table_dev` + coherent doorbell; promotions happen *between* steps) | Low-latency single/few-user decode on 1 GPU (`~85–98 tok/s`) **and** fast prefill (`<5 min` @ `300K`) |
+
+In short:
+- An **expert cache** tries to *move weights to the GPU* inside the forward pass on every miss — great when a batch of 1,024 prefill tokens reuses each transferred weight 20+ times, but bottlenecked by PCIe weight bandwidth and cache thrashing during 1–2 token decode.
+- **`SpillMoe`** flips the direction on decode: instead of shipping `~2.4 MB` of cold weights to the GPU for a single vector, it ships only the `~3 KB` activation vector to the CPU over a coherent mailbox, computes the cold experts on pinned P-cores in parallel with the GPU's hot experts + shared expert, and **only promotes genuinely hot experts into HBM2 asynchronously between steps** (slow-changing LFU residency + persistent `G9_EXP_PROFILE`, never thrashing per token). On prefill (`nt > 8`), where weight reuse is high, `SpillMoe` automatically switches to **triple-buffered PCIe Gen4 DMA (`PrefillSpan`)** so the GPU computes all experts at full `mmq_iq` throughput.
+
+#### Implementation Details
+
+`SpillMoe` cleanly splits each MoE layer into **hot** experts (HBM2, compact `v4` layout, `G9_R4=0` = 0% expansion) and **cold** experts (regular pageable host RAM in raw GGUF row layout, **`0 B` GTT**, zero page faults):
 
 1. **Decode / Verify Path (`nt <= 8`, HIP-Graph Safe):**
    - A 64-byte-aligned coherent mapped `SpillMailbox` carries `(layer_id, nt, n_cold, cold_tok[], cold_ids[], cold_wts[], x_in[])` and atomic `ring_ticket` / `done_ticket`.
